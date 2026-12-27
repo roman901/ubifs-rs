@@ -138,15 +138,16 @@ impl LptGeom {
         let pcnt_bits = fls(g.max_leb_cnt.div_ceil(UBIFS_LPT_FANOUT) - 1);
         let lnum_bits = fls(g.max_leb_cnt - 1);
 
-        let bits = |per: u32| -> u64 {
-            (UBIFS_LPT_CRC_BITS + UBIFS_LPT_TYPE_BITS + if big_lpt { pcnt_bits } else { 0 } + per)
-                as u64
-        };
-        let pnode_sz = bits((space_bits * 2 + 1) * UBIFS_LPT_FANOUT).div_ceil(8) as usize;
+        // Only tree nodes carry a node number in the big model.
+        // Including it in the side tables changes their CRC coverage.
+        let header = u64::from(UBIFS_LPT_CRC_BITS + UBIFS_LPT_TYPE_BITS);
+        let tree_header = header + if big_lpt { u64::from(pcnt_bits) } else { 0 };
+        let bytes = |bits: u64| bits.div_ceil(8) as usize;
+        let pnode_sz = bytes(tree_header + u64::from((space_bits * 2 + 1) * UBIFS_LPT_FANOUT));
         let nnode_sz =
-            bits((lpt_lnum_bits + lpt_offs_bits) * UBIFS_LPT_FANOUT).div_ceil(8) as usize;
-        let ltab_sz = bits(g.lpt_lebs * lpt_spc_bits * 2).div_ceil(8) as usize;
-        let lsave_sz = bits(lnum_bits * g.lsave_cnt).div_ceil(8) as usize;
+            bytes(tree_header + u64::from((lpt_lnum_bits + lpt_offs_bits) * UBIFS_LPT_FANOUT));
+        let ltab_sz = bytes(header + u64::from(g.lpt_lebs) * u64::from(lpt_spc_bits) * 2);
+        let lsave_sz = bytes(header + u64::from(lnum_bits) * u64::from(g.lsave_cnt));
 
         let lpt_sz = pnode_cnt as u64 * pnode_sz as u64
             + nnode_cnt as u64 * nnode_sz as u64
@@ -176,6 +177,80 @@ impl LptGeom {
 }
 
 impl Geometry {
+    /// Validate the stored geometry before computing LPT sizes. Compact
+    /// mkfs images have not yet been grown to the attached volume size.
+    pub(crate) fn from_media(sb: &Superblock, master: &Master) -> Result<Self> {
+        let first = u64::from(UBIFS_LOG_LNUM)
+            + u64::from(sb.log_lebs)
+            + u64::from(sb.lpt_lebs)
+            + u64::from(sb.orph_lebs);
+        if !(UBIFS_MIN_LEB_SZ..=UBIFS_MAX_LEB_SZ).contains(&sb.leb_size)
+            || !sb.min_io_size.is_power_of_two()
+            || !sb.leb_size.is_multiple_of(sb.min_io_size)
+            || sb.log_lebs < UBIFS_MIN_LOG_LEBS
+            || sb.lpt_lebs < UBIFS_MIN_LPT_LEBS
+            || sb.orph_lebs < UBIFS_MIN_ORPH_LEBS
+            || sb.jhead_cnt != 1
+            || first + 3 > u64::from(master.leb_cnt)
+            || master.leb_cnt > sb.max_leb_cnt
+            || sb.leb_cnt > sb.max_leb_cnt
+            || sb.max_leb_cnt > i32::MAX as u32
+            || sb.fanout < UBIFS_MIN_FANOUT
+            || sb.fanout > (sb.leb_size - UBIFS_IDX_NODE_SZ as u32) / UBIFS_BRANCH_SZ as u32
+            || sb.lsave_cnt > 256 && u64::from(sb.lsave_cnt) + first > u64::from(sb.max_leb_cnt)
+            || sb.max_bud_bytes > i64::MAX as u64
+            || !(1..=1_000_000_000).contains(&sb.time_gran)
+        {
+            return Err(Error::BadGeometry(
+                "invalid UBIFS area sizes or geometry".into(),
+            ));
+        }
+        if sb.key_fmt != 0 || sb.key_hash > 1 || !matches!(sb.fmt_version, 4 | 5) {
+            return Err(Error::Unsupported(
+                "unknown key or filesystem format".into(),
+            ));
+        }
+        Ok(Self {
+            min_io_size: sb.min_io_size,
+            leb_size: sb.leb_size,
+            leb_cnt: master.leb_cnt,
+            max_leb_cnt: sb.max_leb_cnt,
+            max_bud_bytes: sb.max_bud_bytes,
+            log_lebs: sb.log_lebs,
+            lpt_lebs: sb.lpt_lebs,
+            orph_lebs: sb.orph_lebs,
+            jhead_cnt: sb.jhead_cnt,
+            fanout: sb.fanout,
+            lsave_cnt: sb.lsave_cnt,
+            fmt_version: sb.fmt_version,
+            default_compr: sb.default_compr,
+            flags: sb.flags,
+            uuid: sb.uuid,
+            ro_compat_version: sb.ro_compat_version,
+        })
+    }
+
+    /// Minimum attached volume size for the main area and journal
+    /// (Linux v4.9 validate_sb). The on-disk stream can be smaller if
+    /// the filesystem grows at mount time.
+    pub fn minimum_volume_lebs(&self) -> Result<u32> {
+        if self.leb_size == 0 || self.max_bud_bytes < 3 * u64::from(self.leb_size) {
+            return Err(Error::BadGeometry("invalid journal size".into()));
+        }
+        let journal = self.max_bud_bytes.div_ceil(u64::from(self.leb_size));
+        let main = journal.max(u64::from(self.jhead_cnt) + 2 + 6);
+        let minimum = u64::from(UBIFS_LOG_LNUM)
+            + u64::from(self.log_lebs)
+            + u64::from(self.lpt_lebs)
+            + u64::from(self.orph_lebs)
+            + main;
+        let needed = minimum.max(u64::from(self.leb_cnt));
+        if needed > u64::from(self.max_leb_cnt) {
+            return Err(Error::BadGeometry("journal does not fit in volume".into()));
+        }
+        Ok(needed as u32)
+    }
+
     /// The first LEB of the main area (`main_first`).
     pub fn main_first(&self) -> u32 {
         UBIFS_LOG_LNUM + self.log_lebs + self.lpt_lebs + self.orph_lebs
@@ -207,7 +282,7 @@ impl Geometry {
     /// `max_leb_cnt`, and the tree must fit the corresponding number of
     /// pnodes).
     pub fn lpt(&self) -> LptGeom {
-        let n = self.main_lebs() + self.max_leb_cnt - self.leb_cnt;
+        let n = self.max_leb_cnt - self.main_first();
         LptGeom::calc(self, n)
     }
 
@@ -217,8 +292,7 @@ impl Geometry {
     /// `libubifs/lpt.c`). It matches the height computed by the kernel
     /// at mount: the final `leb_cnt <= max_leb_cnt`.
     pub fn lpt_for_build(&self) -> LptGeom {
-        let n = self.max_leb_cnt - self.main_first();
-        LptGeom::calc(self, n)
+        self.lpt()
     }
 
     /// `ubifs_calc_dflt_lpt_geom`: pick `lpt_lebs`/`big_lpt` for the given
@@ -231,11 +305,11 @@ impl Geometry {
         let set_main = |g: &mut Geometry, ml: u32| {
             g.leb_cnt = UBIFS_LOG_LNUM + g.log_lebs + g.lpt_lebs + g.orph_lebs + ml;
         };
-        let ml = *main_lebs - g.lpt_lebs;
-        set_main(&mut g, ml);
         if *main_lebs <= g.lpt_lebs {
             return Err(Error::BadGeometry("too few LEBs for LPT area".into()));
         }
+        let ml = *main_lebs - g.lpt_lebs;
+        set_main(&mut g, ml);
 
         // A small LPT must fit into a single LEB, otherwise it becomes big.
         if g.lpt().lpt_sz > g.leb_size as u64 {
@@ -254,8 +328,11 @@ impl Geometry {
                 set_main(&mut g, ml);
                 continue;
             }
-            if g.lpt().ltab_sz > g.leb_size as usize {
-                return Err(Error::BadGeometry("LPT ltab too big".into()));
+            let lpt = g.lpt();
+            if lpt.ltab_sz > g.leb_size as usize
+                || (lpt.big_lpt && lpt.lsave_sz > g.leb_size as usize)
+            {
+                return Err(Error::BadGeometry("LPT table does not fit in a LEB".into()));
             }
             *main_lebs = g.main_lebs();
             return Ok(g);
@@ -297,9 +374,11 @@ pub fn calc_min_log_lebs(
 ) -> u32 {
     let buds = max_bud_bytes.div_ceil(leb_size as u64);
     let align = |x: u64| x.div_ceil(min_io_size as u64) * min_io_size as u64;
-    let mut log_size = align(UBIFS_REF_NODE_SZ as u64) * buds;
-    log_size += align((UBIFS_CS_NODE_SZ + UBIFS_REF_NODE_SZ * (jhead_cnt as usize + 2)) as u64);
-    (log_size.div_ceil(leb_size as u64) + 1) as u32
+    let per_bud = align(UBIFS_REF_NODE_SZ as u64);
+    let head =
+        align(UBIFS_CS_NODE_SZ as u64 + UBIFS_REF_NODE_SZ as u64 * (u64::from(jhead_cnt) + 2));
+    let log_size = u128::from(per_bud) * u128::from(buds) + u128::from(head);
+    u32::try_from(log_size.div_ceil(u128::from(leb_size)) + 1).unwrap_or(u32::MAX)
 }
 
 /// The default `max_bud_bytes` (mkfs.ubifs get_options): ~12.5% of the

@@ -11,10 +11,19 @@ careful ports of `mkfs.ubifs` and `ubinize` and produce
 tools in Docker and, offline, against a committed corpus they
 generated.
 
-There is no other UBIFS implementation on crates.io; if you need to
-inspect, extract, generate, check or repack UBIFS/UBI images from Rust
-(firmware tooling, embedded flashing pipelines, forensics), this is the
-place.
+See the [reader parity review](docs/reader-parity.md) for comparisons with
+Linux 4.9.228, 7.3.11 and 7.4, recovery cases, migration notes and tests.
+
+```toml
+[dependencies]
+ubifs = "0.2"
+```
+
+When upgrading from 0.1, construct `ubi::Dump` with `Dump::parse`.
+It now caches the selected mappings in private fields. Callers that
+previously used struct literals must switch to the parser.
+See [migration notes](docs/reader-parity.md#caller-migration-and-verification)
+for volume sizing and verification.
 
 ## Feature matrix vs the official tools
 
@@ -23,17 +32,18 @@ place.
 | Read committed volumes (SB/MST/LPT incl. big-LPT and sparse kernel-commit trees, TNC, xattrs, special files) | mount | ✅ | — |
 | Read ZLIB/LZO-compressed data | mount | ✅ (pure Rust) | — |
 | Read ZSTD-compressed data | mount | ✅ `zstd` feature (C libzstd) | — |
-| Journal replay (post-crash state), orphan area | mount | ✅ | semantics |
+| Journal replay and orphan area | mount | Partial read-side recovery | [scope](docs/reader-parity.md) |
 | mkfs: `-m/-e/-c/-f/-j/-l/-x none/-p/-U/-R/-k/-X/-F` | mkfs.ubifs | ✅ | **byte-identical** |
 | mkfs: xattrs, hard links, holes, devices, fifos, sockets, devtable | mkfs.ubifs | ✅ | **byte-identical** |
 | mkfs: compressed writes (`-x lzo/zlib`, `favor_lzo`) | mkfs.ubifs | ✅ | valid, not byte-identical¹ |
 | mkfs: `-x zstd` | mkfs.ubifs | ✅ `zstd` feature | valid, not byte-identical¹ |
 | mkfs from a directory (`-r`) | mkfs.ubifs | ✅ `walk::from_directory` | — |
 | Build UBI images (ini configs, dynamic/static volumes, alignment, autoresize/skip-check, image-seq) | ubinize | ✅ | **byte-identical** |
-| Parse UBI dumps (volume table, EC/VID, static CRCs, `ubinfo` view) | ubinfo | ✅ | — |
+| Parse UBI dumps (layout copies, EC/VID, duplicate LEBs, static CRCs) | UBI attach / ubinfo | Strict offline scan | [scope](docs/reader-parity.md) |
 | Consistency check (the fsck.ubifs problem table, detection + repair-mode classification) | fsck.ubifs | ✅ detection | semantics |
 | fsck repair — the `-y -b` rebuild (scan every main-area LEB without the index, no sqnum boundary: uncommitted bud tails are recovered; deletions via `nlink`-0/`inum`-0 markers; `parse_*` node validation; truncation nodes and stale-block dropping of `calculate_file_info`; holes become zeros — never a truncation, never a dropped file; hard links stay links; unreachable files are deleted like the official rebuild — no lost+found; a missing root creates an empty filesystem; no master needed) | fsck.ubifs | ✅ `fsck::rebuild` → `walk::Plan` (image-based) | semantics |
-| Encrypted (format 5) volumes | mount/fsck | ❌ refused explicitly | — |
+| Plaintext format 5 with directory cookies | mount | read and build | [kernel tests](docs/reader-parity.md#linux-7x) |
+| Encrypted volumes | mount/fsck | ❌ refused explicitly | — |
 | Authenticated volumes | — (fsck refuses) | ❌ refused explicitly | — |
 
 ¹ mkfs.ubifs compresses with zlib (raw deflate, 2 KiB window, memLevel
@@ -72,7 +82,8 @@ let fs = reader::Ubifs::new(dump.volume_lebs(0))?; // post-journal-replay state
 for p in fs.check().problems {
     eprintln!("{:?}: {}", p.kind, p.detail);
 }
-let tree = fs.extract()?; // tree::Inode, mirrors the on-flash metadata
+fs.verify()?;
+let plan = fs.extract_plan()?; // preserve hard links when repacking with mkfs_plan
 ```
 
 Build a UBI image from an ini configuration (an `ubinize` equivalent):
@@ -116,8 +127,11 @@ and asserts the checker classifies each one per the fsck.ubifs problem
 table.
 
 A real-world volume can be plugged into `tests/stock_dump.rs` via the
-`UBIFS_STOCK_DUMP` environment variable (any UBI dump; skips without
-it).
+`UBIFS_STOCK_DUMP` environment variable. The test expects nonempty
+UBIFS volume 0, 128 KiB PEBs and 2 KiB minimum I/O with the default
+header offsets. It skips when the variable is absent.
+To compare the same images against Linux 4.9 and 7.x in QEMU, follow the
+[mounted-tree test instructions](docs/reader-parity.md#independent-comparison-against-a-mounted-kernel-tree).
 
 ## Format notes that are easy to break
 
@@ -143,17 +157,24 @@ builders must keep the parity harnesses green:
   windowBits = -11), not zlib-wrapped ones;
 - device numbers ride inline in the inode as the glibc `makedev`
   encoding; device/fifo/socket inodes have size 0;
-- `UBIFS_LAYOUT_VOLUME_ID` is `0x7FFFFFFF − 0x1000`; empty volume-table
+- `UBI_LAYOUT_VOLUME_ID` is `0x7FFFFFFF − 0x1000`; empty volume-table
   records still carry a CRC.
 
 ## Limitations
 
+- Use `Dump::parse` to construct a dump. The mapping is cached and its
+  fields are private. Invalid programmed headers, ambiguous masters and
+  unresolved replay errors now fail the read. See the [migration notes](docs/reader-parity.md).
+- Tree extraction requires UTF-8 names. Use `extract_plan` and `mkfs_plan`
+  to preserve hard links through a repack.
 - fsck repair is the rebuild submode only (`fsck::rebuild`): the
   non-rebuild modes repair a live TNC in place and do not map onto
   images. The lost+found flow belongs to those modes — the official
   rebuild (and this port) deletes unreachable files instead.
-- Encrypted (format 5 / double-hash) volumes are refused with a clear
-  error; reading them is planned.
+- The builder defaults to format 4. Set `Options::fmt_version` to 5 to
+  generate a fresh set of directory cookies. The tree API does not
+  preserve pre-existing cookie values. Encrypted and authenticated
+  volumes are unsupported. Use the `zstd` feature for ZSTD data.
 - The `zstd` feature links the C libzstd; everything else is pure Rust.
 - Bad-block and wear-leveling management is out of scope (that is
   UBI's job on the device).

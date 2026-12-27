@@ -543,6 +543,12 @@ pub trait LebSource {
     fn leb(&self, lnum: u32) -> Option<&[u8]>;
 }
 
+impl LebSource for &[Option<Vec<u8>>] {
+    fn leb(&self, lnum: u32) -> Option<&[u8]> {
+        self.get(lnum as usize).and_then(|l| l.as_deref())
+    }
+}
+
 impl LebSource for Vec<Option<Vec<u8>>> {
     fn leb(&self, lnum: u32) -> Option<&[u8]> {
         self.get(lnum as usize).and_then(|l| l.as_deref())
@@ -553,6 +559,41 @@ impl<T: LebSource + ?Sized> LebSource for &T {
     fn leb(&self, lnum: u32) -> Option<&[u8]> {
         (**self).leb(lnum)
     }
+}
+
+/// Linux reads ltab during read-only initialization. The additional
+/// lsave is needed at writable initialization and checked by the checker.
+pub(crate) fn validate_tables(
+    src: &dyn LebSource,
+    g: &crate::geometry::Geometry,
+    geom: &LptGeom,
+    master: &crate::media::Master,
+    check_lsave: bool,
+) -> Result<()> {
+    let node = |lnum: u32, offs: u32, len: usize| {
+        if !(g.lpt_first()..=g.lpt_last()).contains(&lnum) {
+            return Err(Error::BadNode("LPT table outside LPT area".into()));
+        }
+        src.leb(lnum)
+            .and_then(|b| b.get(offs as usize..))
+            .and_then(|b| b.get(..len))
+            .ok_or_else(|| Error::MissingData(format!("missing LPT table at {lnum}:{offs}")))
+    };
+    let ltab = node(master.ltab_lnum, master.ltab_offs, geom.ltab_sz)?;
+    for lp in unpack_ltab(geom, ltab)? {
+        if lp.free + lp.dirty > g.leb_size {
+            return Err(Error::BadNode("invalid LPT free and dirty space".into()));
+        }
+    }
+    if check_lsave && geom.big_lpt {
+        let lsave = node(master.lsave_lnum, master.lsave_offs, geom.lsave_sz)?;
+        for lnum in unpack_lsave(geom, lsave)? {
+            if !(g.main_first()..g.leb_cnt).contains(&lnum) {
+                return Err(Error::BadNode("lsave entry outside main area".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read the main-area lprops from the LPT (kernel semantics: absent

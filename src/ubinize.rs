@@ -94,6 +94,11 @@ impl Options {
             Some(v) => v,
             None => align(UBI_EC_HDR_SIZE as u32, sub),
         };
+        if vid < UBI_EC_HDR_SIZE as u32
+            || vid > self.peb_size.saturating_sub(UBI_VID_HDR_SIZE as u32)
+        {
+            return Err(Error::BadGeometry("invalid VID header offset".into()));
+        }
         let data = align(vid + UBI_VID_HDR_SIZE as u32, self.min_io_size);
         if data >= self.peb_size {
             return Err(Error::BadGeometry(
@@ -310,8 +315,9 @@ pub fn parse_size(s: &str) -> Result<u64> {
     };
     num.trim()
         .parse::<u64>()
-        .map(|v| v * mul)
-        .map_err(|_| Error::Other(format!("bad size \"{s}\"")))
+        .ok()
+        .and_then(|v| v.checked_mul(mul))
+        .ok_or_else(|| Error::Other(format!("bad size \"{s}\"")))
 }
 
 /// Build the UBI image (the full ubinize flow: volumes sequentially
@@ -333,6 +339,18 @@ pub fn build_image(opts: &Options, vols: &[Volume]) -> Result<Vec<u8>> {
     // Cross-volume checks (ubinize main).
     let mut autoresize = false;
     for (i, v) in vols.iter().enumerate() {
+        let usable = usable_leb(v.vol_alignment)? as u64;
+        if v.vol_name.is_empty()
+            || v.vol_name.len() > crate::ubi::UBI_VOL_NAME_MAX
+            || v.vol_name.as_bytes().contains(&0)
+            || v.bytes == 0
+            || v.bytes.div_ceil(usable) > i32::MAX as u64
+            || v.image
+                .as_ref()
+                .is_some_and(|img| img.len() as u64 > v.bytes)
+        {
+            return Err(Error::BadGeometry("invalid volume name or size".into()));
+        }
         if v.vol_id >= max_volumes {
             return Err(Error::BadGeometry(format!(
                 "too high volume id {}, max is {max_volumes}",
@@ -377,7 +395,7 @@ pub fn build_image(opts: &Options, vols: &[Volume]) -> Result<Vec<u8>> {
     for v in vols {
         let data_pad = leb_size % v.vol_alignment;
         vtbl[v.vol_id as usize] = VtblRecord {
-            reserved_pebs: v.bytes.div_ceil(leb_size as u64) as u32,
+            reserved_pebs: v.bytes.div_ceil(u64::from(leb_size - data_pad)) as u32,
             alignment: v.vol_alignment,
             data_pad,
             vol_type: match v.vol_type {

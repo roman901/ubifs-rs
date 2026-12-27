@@ -22,6 +22,10 @@ fn golden() -> Vec<Option<Vec<u8>>> {
 /// Rewrite a field of the node at (lnum, offs) and recompute the node
 /// CRC (corruption with a *valid* CRC — what the official images do).
 fn patch(lebs: &mut [Option<Vec<u8>>], lnum: u32, offs: usize, field_off: usize, bytes: &[u8]) {
+    // Keep both master payloads in sync to reach the intended field check.
+    if lnum == UBIFS_MST_LNUM {
+        patch(lebs, lnum + 1, offs, field_off, bytes);
+    }
     let leb = lebs[lnum as usize].as_mut().unwrap();
     let len = u32::from_le_bytes(leb[offs + 16..offs + 20].try_into().unwrap()) as usize;
     leb[offs + field_off..offs + field_off + bytes.len()].copy_from_slice(bytes);
@@ -207,7 +211,9 @@ fn corruption_matrix() {
                 let mut node = vec![0u8; UBIFS_REF_NODE_SZ];
                 node[24..28].copy_from_slice(&9999u32.to_le_bytes());
                 finish_node(&mut node, UBIFS_REF_NODE, 1000);
-                leb[32..32 + UBIFS_REF_NODE_SZ].copy_from_slice(&node);
+                let end = 32 + node.len();
+                leb[32..end].copy_from_slice(&node);
+                leb[end..].fill(0xff);
             }),
         },
         Case {
@@ -221,7 +227,7 @@ fn corruption_matrix() {
                 let log_lebs = u32::from_le_bytes(lebs_first_sb(l)[56..60].try_into().unwrap());
                 let orph = 3 + log_lebs + lpt_lebs;
                 let flags = u32::from_le_bytes(lebs_master(l)[40..44].try_into().unwrap());
-                let nf = (flags | UBIFS_MST_ORPHS) & !UBIFS_MST_NO_ORPHS;
+                let nf = flags & !UBIFS_MST_NO_ORPHS;
                 patch(l, 1, 0, 40, &nf.to_le_bytes());
                 let leb = l[orph as usize].as_mut().unwrap();
                 let mut node = vec![0u8; UBIFS_ORPH_NODE_SZ];

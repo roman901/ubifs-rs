@@ -18,7 +18,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: ["--all-features", "", "--no-default-features", "--features zlib", "--features lzo"]
+        features:
+          - "--all-features"
+          - ""
+          - "--no-default-features"
+          - "--no-default-features --features zlib"
+          - "--no-default-features --features lzo"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -50,6 +50,7 @@ pub mod geometry;
 pub mod journal;
 pub mod key;
 pub mod lpt;
+mod master;
 pub mod media;
 pub mod mkfs;
 pub mod reader;
@@ -441,23 +442,26 @@ mod tests {
         trun[48..56].copy_from_slice(&4096u64.to_le_bytes());
         put(&mut bud, trun, sqn());
 
-        // Place the bud in the first LEB past the committed ones and
-        // reference it from the log (right after the CS node).
-        lebs[leb_cnt] = Some({
+        // Use an empty main-area LEB within the volume and reference
+        // it from the log (right after the CS node).
+        let bud_lnum = image.master.gc_lnum;
+        lebs[bud_lnum as usize] = Some({
             let mut l = vec![0xFF; 126976];
             l[..bud.len()].copy_from_slice(&bud);
             l
         });
         let mut refn = vec![0u8; crate::media::UBIFS_REF_NODE_SZ];
-        refn[24..28].copy_from_slice(&(leb_cnt as u32).to_le_bytes());
+        refn[24..28].copy_from_slice(&bud_lnum.to_le_bytes());
         refn[28..32].copy_from_slice(&0u32.to_le_bytes());
         refn[32..36].copy_from_slice(&0u32.to_le_bytes());
         crate::media::finish_node(&mut refn, crate::media::UBIFS_REF_NODE, sqn());
         if let Some(log) = lebs[3].as_mut() {
-            log[32..32 + crate::media::UBIFS_REF_NODE_SZ].copy_from_slice(&refn);
+            let end = 32 + refn.len();
+            log[32..end].copy_from_slice(&refn);
+            crate::media::ubifs_pad(&mut log[end..2048]);
         }
 
-        let fs = Ubifs::new(lebs[..leb_cnt + 1].to_vec()).unwrap();
+        let fs = Ubifs::new(lebs[..leb_cnt].to_vec()).unwrap();
         fs.verify().unwrap();
         assert!(fs.is_dirty());
 

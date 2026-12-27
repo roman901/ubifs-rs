@@ -227,19 +227,15 @@ pub fn check(lebs: &[Option<Vec<u8>>]) -> CheckReport {
     }
     if sb.fanout < UBIFS_MIN_FANOUT
         || sb.fanout as usize
-            > (sb.leb_size as usize - UBIFS_IDX_NODE_SZ)
-                / (UBIFS_BRANCH_SZ + crate::key::UBIFS_MAX_KEY_LEN)
+            > (sb.leb_size as usize).saturating_sub(UBIFS_IDX_NODE_SZ) / UBIFS_BRANCH_SZ
     {
         r.add(
             ProblemKind::SbCorrupted,
             format!("bad fanout {}", sb.fanout),
         );
     }
-    if sb.fmt_version != 4 && sb.fmt_version != 5 {
-        r.add(
-            ProblemKind::SbCorrupted,
-            format!("bad fmt_version {}", sb.fmt_version),
-        );
+    if let Err(e) = sb.check_features() {
+        r.add(ProblemKind::SbCorrupted, e.to_string());
     }
     if sb.log_lebs < UBIFS_MIN_LOG_LEBS
         || sb.log_lebs >= sb.max_leb_cnt.saturating_sub(UBIFS_MIN_LEB_CNT)
@@ -254,26 +250,12 @@ pub fn check(lebs: &[Option<Vec<u8>>]) -> CheckReport {
     }
 
     // --- The master node. ---
-    let master = (|| -> Option<Master> {
-        for lnum in [UBIFS_MST_LNUM, UBIFS_MST_LNUM + 1] {
-            let Some(l) = lebs.get(lnum as usize).and_then(|l| l.as_deref()) else {
-                continue;
-            };
-            let Ok((node, _)) = parse_node(l, l.len(), "master") else {
-                continue;
-            };
-            if node[20] != UBIFS_MST_NODE {
-                continue;
-            }
-            if let Ok(m) = Master::parse(node) {
-                return Some(m);
-            }
+    let master = match crate::master::select(lebs, &sb) {
+        Ok(master) => master,
+        Err(e) => {
+            r.add(ProblemKind::MstCorrupted, e.to_string());
+            return r;
         }
-        None
-    })();
-    let Some(master) = master else {
-        r.add(ProblemKind::MstCorrupted, "no valid master node");
-        return r;
     };
     if master.leb_cnt == 0 || master.leb_cnt > sb.max_leb_cnt {
         r.add(
@@ -281,18 +263,13 @@ pub fn check(lebs: &[Option<Vec<u8>>]) -> CheckReport {
             format!("bad leb_cnt {}", master.leb_cnt),
         );
     }
-    // The static areas must fit into the actual volume — the geometry
-    // math (main_lebs) would underflow otherwise.
-    if UBIFS_LOG_LNUM + sb.log_lebs + sb.lpt_lebs + sb.orph_lebs + 4 > master.leb_cnt {
-        r.add(
-            ProblemKind::SbCorrupted,
-            format!(
-                "areas do not fit into leb_cnt {}: log {} lpt {} orph {}",
-                master.leb_cnt, sb.log_lebs, sb.lpt_lebs, sb.orph_lebs
-            ),
-        );
-        return r;
-    }
+    let geometry = match Geometry::from_media(&sb, &master) {
+        Ok(g) => g,
+        Err(e) => {
+            r.add(ProblemKind::SbCorrupted, e.to_string());
+            return r;
+        }
+    };
     if master.gc_lnum != 0 && master.gc_lnum >= master.leb_cnt {
         r.add(
             ProblemKind::MstCorrupted,
@@ -300,29 +277,13 @@ pub fn check(lebs: &[Option<Vec<u8>>]) -> CheckReport {
         );
     }
 
-    let geometry = Geometry {
-        min_io_size: sb.min_io_size,
-        leb_size: sb.leb_size,
-        leb_cnt: master.leb_cnt,
-        max_leb_cnt: sb.max_leb_cnt,
-        max_bud_bytes: sb.max_bud_bytes,
-        log_lebs: sb.log_lebs,
-        lpt_lebs: sb.lpt_lebs,
-        orph_lebs: sb.orph_lebs,
-        jhead_cnt: sb.jhead_cnt,
-        fanout: sb.fanout,
-        lsave_cnt: sb.lsave_cnt,
-        fmt_version: sb.fmt_version,
-        default_compr: sb.default_compr,
-        flags: sb.flags,
-        uuid: sb.uuid,
-        ro_compat_version: sb.ro_compat_version,
-    };
-
     // --- The LPT and the space statistics. ---
     let lptg: LptGeom = geometry.lpt();
+    if let Err(e) = lpt::validate_tables(&lebs, &geometry, &lptg, &master, true) {
+        r.add(ProblemKind::LptCorrupted, e.to_string());
+    }
     match lpt::read_lprops(
-        &lebs.to_vec(),
+        &lebs,
         &lptg,
         geometry.lpt_first(),
         geometry.leb_size,
@@ -400,23 +361,33 @@ pub fn check(lebs: &[Option<Vec<u8>>]) -> CheckReport {
     }
 
     // --- The TNC index. ---
-    let src: Vec<Option<Vec<u8>>> = lebs.to_vec();
+    let src = lebs;
     let tnc = Tnc::new(&src);
     let mut leaves = Vec::new();
-    match tnc.walk(
+    match tnc.walk_volume(
         Branch {
             lnum: master.root_lnum,
             offs: master.root_offs,
             len: master.root_len,
             key: Key::default(),
         },
+        &geometry,
         |leaf| {
             leaves.push(leaf);
             Ok(())
         },
     ) {
-        Ok(n) => {
-            if n == 0 {
+        Ok(bytes) => {
+            if bytes != master.index_size {
+                r.add(
+                    ProblemKind::IncorrectIdxSize,
+                    format!(
+                        "index size: master {} != computed {bytes}",
+                        master.index_size
+                    ),
+                );
+            }
+            if leaves.is_empty() {
                 r.add(ProblemKind::EmptyTnc, "the index has no leaves");
             }
         }
@@ -425,13 +396,6 @@ pub fn check(lebs: &[Option<Vec<u8>>]) -> CheckReport {
             return r;
         }
     }
-    if !check_index_key_order(&src, &geometry, &master, &mut r) {
-        return r;
-    }
-    // The index size cross-check.
-    let index_size: u64 = leaves.iter().map(|l| l.len as u64).sum::<u64>() * 2;
-    let _ = index_size; // aligned sizes are compared by the walk above
-
     // --- The journal and the orphan area. ---
     match journal::parse(&src, &master, geometry.log_lebs, geometry.leb_size as usize) {
         Ok(_) => {}
@@ -449,84 +413,9 @@ pub fn check(lebs: &[Option<Vec<u8>>]) -> CheckReport {
     }
 
     // --- The tree semantics. ---
-    check_tree(&src, &leaves, &master, &mut r);
+    check_tree(src, &leaves, &master, &mut r);
     r.tree_checked = true;
     r
-}
-
-/// Keys inside index nodes must be sorted; branches must point inside
-/// the volume. Returns false when the index is unusable.
-fn check_index_key_order(
-    src: &[Option<Vec<u8>>],
-    geometry: &Geometry,
-    master: &Master,
-    r: &mut CheckReport,
-) -> bool {
-    let owned_src: Vec<Option<Vec<u8>>> = src.to_vec();
-    let tnc = Tnc::new(&owned_src);
-    let mut ok = true;
-    let mut idx_bytes = 0u64;
-    // Walk the index nodes level by level via the root.
-    fn walk_idx(
-        tnc: &Tnc,
-        br: Branch,
-        geometry: &Geometry,
-        r: &mut CheckReport,
-        ok: &mut bool,
-        idx_bytes: &mut u64,
-    ) {
-        let node = match tnc.idx_node(br) {
-            Ok(n) => n,
-            Err(e) => {
-                r.add(ProblemKind::TncCorrupted, format!("{e}"));
-                *ok = false;
-                return;
-            }
-        };
-        *idx_bytes += (idx_node_sz(node.branches.len()).div_ceil(8) * 8) as u64;
-        // Branch keys must be strictly ascending.
-        for w in node.branches.windows(2) {
-            if w[0].key >= w[1].key {
-                r.add(
-                    ProblemKind::TncCorrupted,
-                    format!("unsorted branch keys at {}:{})", br.lnum, br.offs),
-                );
-                *ok = false;
-            }
-        }
-        for b in &node.branches {
-            if b.lnum >= geometry.leb_cnt || b.offs + b.len > geometry.leb_size {
-                r.add(
-                    ProblemKind::TncCorrupted,
-                    format!("branch points outside the volume: {b:?}"),
-                );
-                *ok = false;
-            }
-        }
-        if node.level > 0 {
-            for b in &node.branches {
-                walk_idx(tnc, *b, geometry, r, ok, idx_bytes);
-            }
-        }
-    }
-    let root = Branch {
-        lnum: master.root_lnum,
-        offs: master.root_offs,
-        len: master.root_len,
-        key: Key::default(),
-    };
-    walk_idx(&tnc, root, geometry, r, &mut ok, &mut idx_bytes);
-    // The master's index_size must match the on-flash index.
-    if idx_bytes != master.index_size {
-        r.add(
-            ProblemKind::IncorrectIdxSize,
-            format!(
-                "index size: master {} != computed {idx_bytes}",
-                master.index_size
-            ),
-        );
-    }
-    ok
 }
 
 /// The soft leaf collection for the semantic stage: invalid leaves
@@ -793,7 +682,18 @@ fn check_tree(src: &[Option<Vec<u8>>], leaves: &[LeafRef], master: &Master, r: &
             );
         }
         let is_dir = ino.mode & 0o170000 == 0o040000;
-        let want = if is_dir { cnt + 1 } else { cnt };
+        // A directory has links from its parent, itself and each
+        // immediate subdirectory's ".." entry.
+        let want = if is_dir {
+            2 + dents
+                .get(&inum)
+                .into_iter()
+                .flatten()
+                .filter(|d| d.itype == UBIFS_ITYPE_DIR)
+                .count() as u32
+        } else {
+            cnt
+        };
         if ino.nlink == 0 {
             r.add(
                 ProblemKind::FileHas0NlinkInode,

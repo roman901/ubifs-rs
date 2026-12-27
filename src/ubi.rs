@@ -147,6 +147,37 @@ impl VidHeader {
         })
     }
 
+    fn valid_for(&self, leb_size: u32) -> bool {
+        if self.copy_flag > 1
+            || self.lnum > i32::MAX as u32
+            || self.vol_id > i32::MAX as u32
+            || self.data_pad >= leb_size / 2
+            || self.data_size > leb_size - self.data_pad
+            || (self.vol_id < UBI_MAX_VOLUMES && self.compat != 0)
+            || (UBI_MAX_VOLUMES..UBI_LAYOUT_VOLUME_ID).contains(&self.vol_id)
+        {
+            return false;
+        }
+        match self.vol_type {
+            UBI_VID_STATIC => {
+                self.lnum < self.used_ebs
+                    && self.used_ebs <= i32::MAX as u32
+                    && self.data_size != 0
+                    && (self.lnum + 1 == self.used_ebs
+                        || self.data_size == leb_size - self.data_pad)
+            }
+            UBI_VID_DYNAMIC => {
+                self.used_ebs == 0
+                    && if self.copy_flag == 0 {
+                        self.data_size == 0 && self.data_crc == 0
+                    } else {
+                        self.data_size != 0
+                    }
+            }
+            _ => false,
+        }
+    }
+
     /// Serialize to raw bytes with a CRC.
     pub fn to_bytes(&self) -> [u8; UBI_VID_HDR_SIZE] {
         let mut b = [0u8; UBI_VID_HDR_SIZE];
@@ -222,9 +253,8 @@ impl VtblRecord {
             name: b[16..144].try_into().unwrap(),
             flags: b[144],
         };
-        // An empty record (all FF / zeros) skips the CRC check.
-        if rec.reserved_pebs == 0 {
-            return Ok(rec);
+        if rec.name_len as usize > UBI_VOL_NAME_MAX {
+            return Err(Error::BadNode("volume name too long".into()));
         }
         // The record CRC is in the kernel form (crc32_le without the
         // final XOR) over all 168 bytes before the crc field.
@@ -292,8 +322,14 @@ impl UbiGeometry {
     /// up to min_io). For a 128 KiB PEB flash with 2 KiB min_io this
     /// gives vid @2048 and data @4096.
     pub fn from_peb_size(peb_size: u32, min_io_size: u32) -> UbiGeometry {
-        let vid = min_io_size.min(peb_size);
-        let data = (vid + UBI_VID_HDR_SIZE as u32).div_ceil(min_io_size) * min_io_size;
+        // Preserve the infallible constructor. Invalid inputs produce
+        // unusable offsets which Dump::parse rejects before slicing.
+        let vid = if min_io_size.is_power_of_two() {
+            min_io_size.max(UBI_EC_HDR_SIZE as u32)
+        } else {
+            0
+        };
+        let data = vid.saturating_mul(2);
         UbiGeometry {
             peb_size,
             vid_hdr_offset: vid,
@@ -302,7 +338,87 @@ impl UbiGeometry {
     }
 }
 
-/// A parsed UBI partition dump.
+/// A validated mapping for a single (volume, LEB) pair. Keep the VID
+/// and payload together so static CRC checks always use the selected copy.
+#[derive(Clone, Copy)]
+struct Mapped<'a> {
+    vid: VidHeader,
+    sqnum: u64,
+    data: &'a [u8],
+}
+
+impl<'a> Mapped<'a> {
+    fn newer(self, other: Self) -> Result<Self> {
+        if self.sqnum == other.sqnum {
+            return Err(Error::BadNode(format!(
+                "equal VID sqnum {} for volume {} LEB {}",
+                self.sqnum, self.vid.vol_id, self.vid.lnum
+            )));
+        }
+        let (new, old) = if self.sqnum > other.sqnum {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        // A wear-leveling copy may have been interrupted after writing
+        // its header. Only this kind of move requires a payload CRC here.
+        if new.vid.copy_flag == 1
+            && crc32(&new.data[..new.vid.data_size as usize]) != new.vid.data_crc
+        {
+            return Ok(old);
+        }
+        Ok(new)
+    }
+}
+
+fn table(data: &[u8]) -> Result<Vec<VtblRecord>> {
+    let mut records = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let mut autoresize = false;
+    for bytes in data
+        .as_chunks::<UBI_VTBL_RECORD_SIZE>()
+        .0
+        .iter()
+        .take(UBI_MAX_VOLUMES as usize)
+    {
+        let rec = VtblRecord::parse(bytes)?;
+        if rec.reserved_pebs == 0 {
+            if rec != VtblRecord::empty() {
+                return Err(Error::BadNode("nonempty unused volume record".into()));
+            }
+        } else {
+            let name_len = rec.name_len as usize;
+            if rec.reserved_pebs > i32::MAX as u32
+                || rec.alignment == 0
+                || rec.alignment as usize > data.len()
+                || rec.data_pad != data.len() as u32 % rec.alignment
+                || !matches!(rec.vol_type, UBI_VID_DYNAMIC | UBI_VID_STATIC)
+                || rec.upd_marker > 1
+                || name_len == 0
+                || name_len > UBI_VOL_NAME_MAX
+                || rec.name[name_len] != 0
+                || rec.name[..name_len].contains(&0)
+                || !names.insert(rec.name[..name_len].to_vec())
+            {
+                return Err(Error::BadNode(format!(
+                    "invalid volume record {}",
+                    records.len()
+                )));
+            }
+            if rec.flags & UBI_VTBL_AUTORESIZE_FLG != 0 {
+                if autoresize {
+                    return Err(Error::BadNode("multiple autoresize volumes".into()));
+                }
+                autoresize = true;
+            }
+        }
+        records.push(rec);
+    }
+    Ok(records)
+}
+
+/// A parsed UBI partition dump. Construct with [`Dump::parse`] so all
+/// accessors use the same validated mapping.
 pub struct Dump<'a> {
     /// The raw partition dump.
     pub raw: &'a [u8],
@@ -310,44 +426,147 @@ pub struct Dump<'a> {
     pub geom: UbiGeometry,
     /// The volume table (layout volume records).
     pub vtbl: Vec<VtblRecord>,
+    index: std::collections::BTreeMap<(u32, u32), Mapped<'a>>,
+    sequence: u32,
+    max_ec: u64,
 }
 
 impl<'a> Dump<'a> {
-    /// Parse a dump: scan the PEBs, read the volume table (the layout
-    /// volume).
+    /// Scan a complete partition or compact ubinize image. Reject mixed
+    /// nonzero image sequences and ambiguous mappings before exposing data.
+    /// Erased PEBs and free PEBs with only an EC header are valid.
     pub fn parse(raw: &'a [u8], geom: UbiGeometry) -> Result<Dump<'a>> {
         let peb = geom.peb_size as usize;
-        if raw.len() < peb * 2 {
-            return Err(Error::MissingData("dump is smaller than two PEBs".into()));
+        let voff = geom.vid_hdr_offset as usize;
+        let doff = geom.data_offset as usize;
+        if voff < UBI_EC_HDR_SIZE
+            || doff.saturating_sub(voff) < UBI_VID_HDR_SIZE
+            || peb.saturating_sub(doff) < UBI_VTBL_RECORD_SIZE
+        {
+            return Err(Error::BadGeometry("invalid UBI header offsets".into()));
         }
-        // Only the first max_volumes records of the LEB are the table
-        // (the LEB tail is 0xFF padding).
-        let leb_size = peb - geom.data_offset as usize;
-        let max_volumes = ((leb_size / UBI_VTBL_RECORD_SIZE) as u32).min(UBI_MAX_VOLUMES) as usize;
-        let mut vtbl = Vec::new();
-        // The layout volume: two PEBs with the layout volume id, lnum
-        // 0/1; the vtbl records live in the data at data_offset.
-        for base in [0usize, peb] {
-            let vid = &raw[base + geom.vid_hdr_offset as usize..];
-            let Ok(vh) = VidHeader::parse(vid) else {
+        if raw.len() / peb < 2 || !raw.len().is_multiple_of(peb) {
+            return Err(Error::MissingData(
+                "expected at least two complete PEBs and no partial tail".into(),
+            ));
+        }
+        let mut sequence = 0;
+        let mut max_ec = 0;
+        let mut index = std::collections::BTreeMap::new();
+        for (i, p) in raw.chunks_exact(peb).enumerate() {
+            if p[0] == 0xff && p.iter().all(|&b| b == 0xff) {
                 continue;
+            }
+            let ec = EcHeader::parse(p)?;
+            if p[4] != UBI_VERSION
+                || ec.vid_hdr_offset != geom.vid_hdr_offset
+                || ec.data_offset != geom.data_offset
+            {
+                return Err(Error::BadGeometry(format!(
+                    "inconsistent EC header at PEB {i}"
+                )));
+            }
+            if ec.ec > i32::MAX as u64 {
+                return Err(Error::BadNode(format!(
+                    "erase counter too large at PEB {i}"
+                )));
+            }
+            max_ec = max_ec.max(ec.ec);
+            if ec.image_seq != 0 {
+                if sequence != 0 && sequence != ec.image_seq {
+                    return Err(Error::BadNode(format!(
+                        "conflicting image_seq {} and {} at PEB {i}",
+                        sequence, ec.image_seq
+                    )));
+                }
+                sequence = ec.image_seq;
+            }
+            let header = &p[voff..voff + UBI_VID_HDR_SIZE];
+            if header.iter().all(|&b| b == 0xff) {
+                continue;
+            }
+            let vid = VidHeader::parse(header)?;
+            let data = &p[doff..];
+            if header[4] != UBI_VERSION || !vid.valid_for(data.len() as u32) {
+                return Err(Error::BadNode(format!("invalid VID at PEB {i}")));
+            }
+            if vid.vol_id == UBI_LAYOUT_VOLUME_ID {
+                if vid.lnum > 1
+                    || vid.vol_type != UBI_VID_DYNAMIC
+                    || vid.compat != UBI_COMPAT_REJECT
+                {
+                    return Err(Error::BadNode(format!("invalid layout VID at PEB {i}")));
+                }
+            } else if vid.vol_id >= UBI_MAX_VOLUMES {
+                match vid.compat {
+                    UBI_COMPAT_DELETE | UBI_COMPAT_PRESERVE => continue,
+                    _ => {
+                        return Err(Error::Unsupported(format!(
+                            "internal volume {}",
+                            vid.vol_id
+                        )))
+                    }
+                }
+            }
+            let block = Mapped {
+                vid,
+                sqnum: be64(header, 40),
+                data,
             };
-            if vh.vol_id != UBI_LAYOUT_VOLUME_ID {
+            let key = (vid.vol_id, vid.lnum);
+            let chosen = match index.get(&key) {
+                None => block,
+                Some(old) => block.newer(*old)?,
+            };
+            index.insert(key, chosen);
+        }
+        // Volume table updates write LEB 0 first. Never merge individual
+        // records from different generations into a synthetic table.
+        let read_table = |n| {
+            let b = index
+                .get(&(UBI_LAYOUT_VOLUME_ID, n))
+                .ok_or_else(|| Error::MissingData(format!("missing layout LEB {n}")))?;
+            table(b.data)
+        };
+        let vtbl = read_table(0).or_else(|first| {
+            read_table(1).map_err(|second| {
+                Error::BadNode(format!("no valid volume table ({first}, {second})"))
+            })
+        })?;
+        for (&(id, lnum), b) in &index {
+            if id == UBI_LAYOUT_VOLUME_ID {
                 continue;
             }
-            let data = &raw[base + geom.data_offset as usize..base + peb];
-            let recs = (data.len() / UBI_VTBL_RECORD_SIZE).min(max_volumes);
-            for r in 0..recs {
-                let rec = VtblRecord::parse(&data[r * UBI_VTBL_RECORD_SIZE..])?;
-                if vtbl.len() <= r {
-                    vtbl.resize(r + 1, VtblRecord::empty());
-                }
-                if rec.reserved_pebs != 0 {
-                    vtbl[r] = rec;
-                }
+            let rec = vtbl
+                .get(id as usize)
+                .ok_or_else(|| Error::BadNode(format!("unknown volume {id}")))?;
+            if lnum >= rec.reserved_pebs
+                || rec.vol_type != b.vid.vol_type
+                || rec.data_pad != b.vid.data_pad
+                || b.vid.used_ebs > rec.reserved_pebs
+            {
+                return Err(Error::BadNode(format!(
+                    "volume {id} LEB {lnum} disagrees with table"
+                )));
             }
         }
-        Ok(Dump { raw, geom, vtbl })
+        Ok(Dump {
+            raw,
+            geom,
+            vtbl,
+            index,
+            sequence,
+            max_ec,
+        })
+    }
+
+    fn mapped<T>(&self, id: u32, f: impl Fn(&Mapped<'a>) -> T) -> Vec<Option<T>> {
+        let mut out = Vec::new();
+        for (&(_, n), b) in self.index.range((id, 0)..=(id, u32::MAX)) {
+            out.resize_with(n as usize + 1, || None);
+            out[n as usize] = Some(f(b));
+        }
+        out
     }
 
     /// The volume list (id, name, type) from the volume table.
@@ -360,25 +579,12 @@ impl<'a> Dump<'a> {
             .collect()
     }
 
-    /// The LEBs of a volume (per the VID headers; unmapped — None).
+    /// The usable LEBs of a volume, excluding alignment padding.
+    /// Holes before the last mapped LEB are returned as `None`.
     pub fn volume_lebs(&self, vol_id: u32) -> Vec<Option<Vec<u8>>> {
-        let mut lebs: Vec<Option<Vec<u8>>> = Vec::new();
-        let peb = self.geom.peb_size as usize;
-        let mut base = 0usize;
-        while base + peb <= self.raw.len() {
-            let vid = &self.raw[base + self.geom.vid_hdr_offset as usize..];
-            if let Ok(vh) = VidHeader::parse(vid) {
-                if vh.vol_id == vol_id {
-                    if lebs.len() <= vh.lnum as usize {
-                        lebs.resize(vh.lnum as usize + 1, None);
-                    }
-                    lebs[vh.lnum as usize] =
-                        Some(self.raw[base + self.geom.data_offset as usize..base + peb].to_vec());
-                }
-            }
-            base += peb;
-        }
-        lebs
+        self.mapped(vol_id, |b| {
+            b.data[..b.data.len() - b.vid.data_pad as usize].to_vec()
+        })
     }
 }
 
@@ -424,57 +630,57 @@ impl<'a> Dump<'a> {
     /// order. Static volumes carry `data_size`/`used_ebs`/`data_crc`
     /// here.
     pub fn volume_vids(&self, vol_id: u32) -> Vec<Option<VidHeader>> {
-        let mut out: Vec<Option<VidHeader>> = Vec::new();
-        let peb = self.geom.peb_size as usize;
-        let mut base = 0usize;
-        while base + peb <= self.raw.len() {
-            let vid = &self.raw[base + self.geom.vid_hdr_offset as usize..];
-            if let Ok(vh) = VidHeader::parse(vid) {
-                if vh.vol_id == vol_id {
-                    if out.len() <= vh.lnum as usize {
-                        out.resize(vh.lnum as usize + 1, None);
-                    }
-                    out[vh.lnum as usize] = Some(vh);
-                }
-            }
-            base += peb;
-        }
-        out
+        self.mapped(vol_id, |b| b.vid)
     }
 
-    /// Verify a static volume: recompute the per-LEB `data_crc` of the
-    /// payload and compare with the VID headers.
+    /// Check a static volume's extent and each payload CRC.
     pub fn verify_static(&self, vol_id: u32) -> Result<()> {
-        let vids = self.volume_vids(vol_id);
-        let lebs = self.volume_lebs(vol_id);
-        for (lnum, (vid, leb)) in vids.iter().zip(lebs.iter()).enumerate() {
-            let Some(vid) = vid else { continue };
-            let Some(leb) = leb else {
+        if !self
+            .vtbl
+            .get(vol_id as usize)
+            .is_some_and(|r| r.vol_type == UBI_VID_STATIC)
+        {
+            return Err(Error::BadNode(format!("volume {vol_id} is not static")));
+        }
+        let mut blocks = self
+            .index
+            .range((vol_id, 0)..=(vol_id, u32::MAX))
+            .peekable();
+        let Some((_, first)) = blocks.peek() else {
+            return Ok(());
+        };
+        let count = first.vid.used_ebs;
+        let mut seen = 0;
+        for (&(_, lnum), b) in blocks {
+            if seen != lnum || count != b.vid.used_ebs || lnum >= count {
                 return Err(Error::MissingData(format!(
-                    "static volume {vol_id}: leb {lnum} is unmapped"
+                    "inconsistent static volume {vol_id} at LEB {seen}"
                 )));
-            };
-            let data = &leb[..vid.data_size as usize];
-            if crate::crc::crc32(data) != vid.data_crc {
+            }
+            let data = &b.data[..b.vid.data_size as usize];
+            if crc32(data) != b.vid.data_crc {
                 return Err(Error::BadCrc(format!(
                     "static volume {vol_id}: leb {lnum} data crc mismatch"
                 )));
             }
+            seen += 1;
         }
-        Ok(())
+        if seen == count {
+            return Ok(());
+        }
+        Err(Error::MissingData(format!(
+            "incomplete static volume {vol_id}"
+        )))
     }
 
-    /// The image sequence number from the first valid EC header.
+    /// Highest erase counter, including free PEBs with no VID header.
+    pub fn max_ec(&self) -> u64 {
+        self.max_ec
+    }
+
+    /// The common nonzero EC sequence, or zero for a legacy image.
     pub fn image_seq(&self) -> Option<u32> {
-        let peb = self.geom.peb_size as usize;
-        let mut base = 0usize;
-        while base + peb <= self.raw.len() {
-            if let Ok(ec) = EcHeader::parse(&self.raw[base..]) {
-                return Some(ec.image_seq);
-            }
-            base += peb;
-        }
-        None
+        Some(self.sequence)
     }
 }
 

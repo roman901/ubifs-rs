@@ -62,13 +62,14 @@ impl Compr {
 /// (`DataNode::size`); it is only used to pre-allocate and to validate.
 pub fn decompress(compr_type: u16, data: &[u8], out_len: usize) -> Result<Vec<u8>> {
     match compr_type {
-        UBIFS_COMPR_NONE => Ok(data.to_vec()),
+        UBIFS_COMPR_NONE if data.len() == out_len => Ok(data.to_vec()),
+        UBIFS_COMPR_NONE => Err(Error::BadNode("raw block length mismatch".into())),
         UBIFS_COMPR_ZLIB => {
             #[cfg(feature = "zlib")]
             {
                 // UBIFS stores a *raw* deflate stream (the kernel crypto
                 // API and mkfs.ubifs both use windowBits = -11).
-                let out = miniz_oxide::inflate::decompress_to_vec(data)
+                let out = miniz_oxide::inflate::decompress_to_vec_with_limit(data, out_len)
                     .map_err(|e| Error::Other(format!("zlib decompress failed: {e:?}")))?;
                 if out.len() != out_len {
                     return Err(Error::Other(format!(
@@ -105,7 +106,7 @@ pub fn decompress(compr_type: u16, data: &[u8], out_len: usize) -> Result<Vec<u8
         UBIFS_COMPR_ZSTD => {
             #[cfg(feature = "zstd")]
             {
-                let out = zstd::decode_all(data)
+                let out = zstd::bulk::decompress(data, out_len)
                     .map_err(|e| Error::Other(format!("zstd decompress failed: {e}")))?;
                 if out.len() != out_len {
                     return Err(Error::Other(format!(

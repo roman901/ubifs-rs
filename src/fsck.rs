@@ -261,19 +261,13 @@ pub fn rebuild(lebs: &[Option<Vec<u8>>]) -> Result<(Plan, RebuildReport)> {
         return Err(Error::BadNode("leb 0 is not a superblock".into()));
     }
     let sb = Superblock::parse(node)?;
-    // The same refusals as the reader (the official fsck refuses
-    // authenticated volumes too).
-    if sb.flags & UBIFS_FLG_AUTHENTICATION != 0 {
-        return Err(Error::Unsupported(
-            "authenticated volumes are not supported".into(),
-        ));
-    }
-    if sb.flags & (UBIFS_FLG_ENCRYPTION | UBIFS_FLG_DOUBLE_HASH) != 0 {
-        return Err(Error::Unsupported(
-            "encrypted (format 5) volumes are not supported".into(),
-        ));
-    }
-    let main_first = UBIFS_LOG_LNUM + sb.log_lebs + sb.lpt_lebs + sb.orph_lebs;
+    sb.check_features()?;
+
+    let main_first = UBIFS_LOG_LNUM
+        .checked_add(sb.log_lebs)
+        .and_then(|n| n.checked_add(sb.lpt_lebs))
+        .and_then(|n| n.checked_add(sb.orph_lebs))
+        .ok_or_else(|| Error::BadGeometry("main area offset overflow".into()))?;
 
     // ---- Step 1: scan every main-area LEB (valid/deleted split and
     // the sqnum boundary of the official `scan_nodes` are implicit

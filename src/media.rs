@@ -28,6 +28,9 @@ pub const UBIFS_FIRST_INO: u32 = 64;
 pub const UBIFS_BLOCK_SIZE: usize = 4096;
 /// Maximum inode inline data size (`UBIFS_MAX_INO_DATA`).
 pub const UBIFS_MAX_INO_DATA: usize = UBIFS_BLOCK_SIZE;
+/// Largest file addressable with a simple key.
+pub const UBIFS_MAX_INODE_SIZE: u64 =
+    (1u64 << crate::key::UBIFS_S_KEY_BLOCK_BITS) * UBIFS_BLOCK_SIZE as u64;
 /// Maximum name length (`UBIFS_MAX_NLEN`).
 pub const UBIFS_MAX_NLEN: usize = 255;
 /// Minimum LEB size (`UBIFS_MIN_LEB_SZ`).
@@ -97,6 +100,10 @@ pub const UBIFS_CRYPT_FL: u32 = 0x40;
 
 /// Node grouping (`UBIFS_NO_NODE_GROUP`).
 pub const UBIFS_NO_NODE_GROUP: u8 = 0;
+/// A non-final member of an atomic journal group.
+pub const UBIFS_IN_NODE_GROUP: u8 = 1;
+/// The final member of an atomic journal group.
+pub const UBIFS_LAST_OF_NODE_GROUP: u8 = 2;
 
 /// Node sizes (the `sizeof` of the corresponding C structures).
 /// Flexible arrays (`data[]`, `branches[]`) are not included.
@@ -121,7 +128,7 @@ pub const UBIFS_IDX_NODE_SZ: usize = 28;
 /// `sizeof(struct ubifs_cs_node)`.
 pub const UBIFS_CS_NODE_SZ: usize = 32;
 /// `sizeof(struct ubifs_orph_node)`.
-pub const UBIFS_ORPH_NODE_SZ: usize = 24;
+pub const UBIFS_ORPH_NODE_SZ: usize = 32;
 /// `sizeof(struct ubifs_sig_node)`.
 pub const UBIFS_SIG_NODE_SZ: usize = 64;
 /// Size of one index branch: lnum+offs+len+key (simple format, 8 bytes).
@@ -139,25 +146,27 @@ pub const MIN_WRITE_SZ: usize = UBIFS_DATA_NODE_SZ + 8;
 /// The padding byte (`UBIFS_PADDING_BYTE`).
 pub const UBIFS_PADDING_BYTE: u8 = 0xCE;
 
-/// Superblock flags (`UBIFS_FLG_*`).
+// Bit 0 is unused in the on-flash superblock flags.
 /// LPT in the big model.
-pub const UBIFS_FLG_BIGLPT: u32 = 0x1;
+pub const UBIFS_FLG_BIGLPT: u32 = 0x02;
 /// Free space must be fixed up on the first mount.
-pub const UBIFS_FLG_SPACE_FIXUP: u32 = 0x2;
-/// Double dent hash (cookies).
-pub const UBIFS_FLG_DOUBLE_HASH: u32 = 0x4;
+pub const UBIFS_FLG_SPACE_FIXUP: u32 = 0x04;
+/// Directory entries carry a second lookup cookie.
+pub const UBIFS_FLG_DOUBLE_HASH: u32 = 0x08;
 /// An encrypted volume.
-pub const UBIFS_FLG_ENCRYPTION: u32 = 0x8;
+pub const UBIFS_FLG_ENCRYPTION: u32 = 0x10;
 /// An authenticated volume (HMAC).
-pub const UBIFS_FLG_AUTHENTICATION: u32 = 0x10;
+pub const UBIFS_FLG_AUTHENTICATION: u32 = 0x20;
 
 /// Master flags (`UBIFS_MST_*`).
 /// The volume was not unmounted cleanly.
 pub const UBIFS_MST_DIRTY: u32 = 0x1;
 /// The orphan area is empty.
 pub const UBIFS_MST_NO_ORPHS: u32 = 0x2;
-/// The orphan area contains records.
-pub const UBIFS_MST_ORPHS: u32 = 0x4;
+/// Master written during recovery.
+pub const UBIFS_MST_RCVRY: u32 = 0x4;
+/// Historical alias. The absence of `UBIFS_MST_NO_ORPHS` signals orphans.
+pub const UBIFS_MST_ORPHS: u32 = UBIFS_MST_RCVRY;
 
 /// On-flash inode types (`UBIFS_ITYPE_*`).
 /// A regular file.
@@ -367,6 +376,37 @@ pub struct Superblock {
 }
 
 impl Superblock {
+    /// Check the features before interpreting index branches or scanning
+    /// leaves. Format 5 uses directory cookies even on plaintext volumes.
+    pub(crate) fn check_features(&self) -> Result<()> {
+        if self.flags & UBIFS_FLG_AUTHENTICATION != 0 {
+            return Err(Error::Unsupported("authenticated volume".into()));
+        }
+        if self.flags & UBIFS_FLG_ENCRYPTION != 0 {
+            return Err(Error::Unsupported("encrypted volume".into()));
+        }
+        let unknown =
+            self.flags & !(UBIFS_FLG_BIGLPT | UBIFS_FLG_SPACE_FIXUP | UBIFS_FLG_DOUBLE_HASH);
+        if unknown != 0 {
+            return Err(Error::Unsupported(format!(
+                "unknown superblock flags {unknown:#x}"
+            )));
+        }
+        if !matches!(self.fmt_version, 4 | 5) || self.ro_compat_version != 0 {
+            return Err(Error::Unsupported(format!(
+                "format {}/{}",
+                self.fmt_version, self.ro_compat_version
+            )));
+        }
+        if self.fmt_version == 5 && self.flags & UBIFS_FLG_DOUBLE_HASH == 0 {
+            return Err(Error::BadNode("format 5 requires directory cookies".into()));
+        }
+        if self.default_compr > UBIFS_COMPR_ZSTD {
+            return Err(Error::BadNode("unknown default compression type".into()));
+        }
+        Ok(())
+    }
+
     /// Field offsets inside the node (after ch): `padding[2] @24`,
     /// `key_hash @26`, `key_fmt @27`, then the structure fields.
     pub fn parse(node: &[u8]) -> Result<Superblock> {
@@ -631,8 +671,11 @@ impl InoNode {
             )));
         }
         let data_len = le32(node, 112) as usize;
-        if node.len() < UBIFS_INO_NODE_SZ + data_len {
+        if data_len > UBIFS_MAX_INO_DATA || node.len() != UBIFS_INO_NODE_SZ + data_len {
             return Err(Error::BadNode("ino node data_len overruns node".into()));
+        }
+        if le64(node, 48) > UBIFS_MAX_INODE_SIZE || le32(node, 28) != 0 {
+            return Err(Error::BadNode("invalid inode size or key".into()));
         }
         Ok(InoNode {
             key: crate::key::Key::from_le8(&node[24..40]),
@@ -716,11 +759,22 @@ impl DentNode {
             )));
         }
         let nlen = le16(node, 50) as usize;
-        if node.len() < UBIFS_DENT_NODE_SZ + nlen + 1 {
-            return Err(Error::BadNode("dent node name overruns node".into()));
+        let key = crate::key::Key::from_le8(&node[24..40]);
+        if !(1..=UBIFS_MAX_NLEN).contains(&nlen)
+            || node.len() != UBIFS_DENT_NODE_SZ + nlen + 1
+            || node[UBIFS_DENT_NODE_SZ + nlen] != 0
+            || node[UBIFS_DENT_NODE_SZ..UBIFS_DENT_NODE_SZ + nlen].contains(&0)
+            || node[49] > UBIFS_ITYPE_SOCK
+            || le64(node, 40) > u64::from(u32::MAX)
+            || !matches!(
+                key.ty(),
+                crate::key::UBIFS_DENT_KEY | crate::key::UBIFS_XENT_KEY
+            )
+        {
+            return Err(Error::BadNode("invalid directory or xattr entry".into()));
         }
         Ok(DentNode {
-            key: crate::key::Key::from_le8(&node[24..40]),
+            key,
             inum: le64(node, 40),
             itype: node[49],
             cookie: le32(node, 52),
@@ -771,6 +825,14 @@ impl DataNode {
                 "data node too short: {}",
                 node.len()
             )));
+        }
+        let size = le32(node, 40) as usize;
+        if !(1..=UBIFS_BLOCK_SIZE).contains(&size)
+            || node.len() > UBIFS_MAX_DATA_NODE_SZ
+            || crate::key::Key::from_le8(&node[24..]).ty() != crate::key::UBIFS_DATA_KEY
+            || le16(node, 44) == UBIFS_COMPR_NONE && node.len() != UBIFS_DATA_NODE_SZ + size
+        {
+            return Err(Error::BadNode("invalid data block size or key".into()));
         }
         Ok(DataNode {
             key: crate::key::Key::from_le8(&node[24..40]),
@@ -950,6 +1012,7 @@ mod tests {
         assert_eq!(UBIFS_DATA_NODE_SZ, 48);
         assert_eq!(UBIFS_DENT_NODE_SZ, 56);
         assert_eq!(UBIFS_TRUN_NODE_SZ, 56);
+        assert_eq!(UBIFS_ORPH_NODE_SZ, UBIFS_CH_SZ + 8);
         assert_eq!(UBIFS_PAD_NODE_SZ, 28);
         assert_eq!(UBIFS_SB_NODE_SZ, 4096);
         assert_eq!(UBIFS_MST_NODE_SZ, 512);

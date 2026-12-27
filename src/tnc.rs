@@ -3,7 +3,8 @@
 //! index.
 
 use crate::error::{Error, Result};
-use crate::key::Key;
+use crate::geometry::Geometry;
+use crate::key::{Key, UBIFS_DENT_KEY, UBIFS_XENT_KEY};
 use crate::media::*;
 
 /// An entry for index building: a key plus the leaf node position.
@@ -58,7 +59,10 @@ pub fn write_index(
     leb_size: u32,
     mut entries: Vec<IdxEntry>,
 ) -> Result<IndexResult> {
-    if fanout < 2 {
+    if entries.is_empty() {
+        return Err(Error::BadNode("empty index".into()));
+    }
+    if !(2..=u32::from(u16::MAX)).contains(&fanout) {
         return Err(Error::BadGeometry(format!("bad fanout {fanout}")));
     }
     let fanout = fanout as usize;
@@ -221,12 +225,17 @@ impl<'a> Tnc<'a> {
             .ok_or_else(|| Error::MissingData(format!("index leb {lnum} is unmapped")))?;
         let offs = offs as usize;
         let len = len as usize;
-        if offs + len > leb.len() {
+        if !offs.is_multiple_of(8) || len > leb.len().saturating_sub(offs) || offs > leb.len() {
             return Err(Error::BadNode(format!(
                 "node at {lnum}:{offs} overruns leb"
             )));
         }
         let (node, _) = parse_node(&leb[offs..], len, "index node")?;
+        if node.len() != len {
+            return Err(Error::BadNode(format!(
+                "branch length mismatch at {lnum}:{offs}"
+            )));
+        }
         Ok(node.to_vec())
     }
 
@@ -239,120 +248,149 @@ impl<'a> Tnc<'a> {
                 br.lnum, br.offs, node[20]
             )));
         }
-        IdxNode::parse(&node)
+        let idx = IdxNode::parse(&node)?;
+        if idx.level > 512
+            || idx.branches.is_empty()
+            || idx_node_sz(idx.branches.len()) != node.len()
+        {
+            return Err(Error::BadNode(
+                "invalid index level, length or child count".into(),
+            ));
+        }
+        for br in &idx.branches {
+            if br.key.ty() > UBIFS_XENT_KEY || !br.offs.is_multiple_of(8) {
+                return Err(Error::BadNode(format!("invalid index branch {br:?}")));
+            }
+        }
+        for w in idx.branches.windows(2) {
+            check_order(w[0].key, w[1].key)?;
+        }
+        Ok(idx)
     }
 
     /// Read a leaf node by reference.
     pub fn leaf_node(&self, leaf: LeafRef) -> Result<Vec<u8>> {
-        self.node_at(leaf.lnum, leaf.offs, leaf.len)
+        let node = self.node_at(leaf.lnum, leaf.offs, leaf.len)?;
+        if node.len() < UBIFS_CH_SZ + 8
+            || u32::from(node[20]) != leaf.key.ty()
+            || Key::from_le8(&node[UBIFS_CH_SZ..]) != leaf.key
+        {
+            return Err(Error::BadNode(format!(
+                "leaf key mismatch at {}:{}",
+                leaf.lnum, leaf.offs
+            )));
+        }
+        Ok(node)
     }
 
     /// Walk the whole tree in-order (in ascending key order).
-    pub fn walk(
+    pub fn walk(&self, root: Branch, visit: impl FnMut(LeafRef) -> Result<()>) -> Result<usize> {
+        self.traverse(root, None, None, visit)
+            .map(|(count, _)| count)
+    }
+
+    /// Check branch bounds while walking. The byte count includes every
+    /// aligned index node exactly once, including the root.
+    pub(crate) fn walk_volume(
         &self,
         root: Branch,
+        geometry: &Geometry,
+        visit: impl FnMut(LeafRef) -> Result<()>,
+    ) -> Result<u64> {
+        self.traverse(root, Some(geometry), None, visit)
+            .map(|(_, size)| size)
+    }
+
+    // Children of an internal node may have the same separator key.
+    // The subtree immediately before an equal separator may already
+    // contain the first matching name, even across several index levels.
+    fn traverse(
+        &self,
+        root: Branch,
+        geometry: Option<&Geometry>,
+        lower: Option<Key>,
         mut visit: impl FnMut(LeafRef) -> Result<()>,
-    ) -> Result<usize> {
-        enum Item {
-            Idx(IdxNode, usize),
-            Leaf(LeafRef),
-        }
-        let mut count = 0usize;
-        let mut stack: Vec<Item> = vec![Item::Idx(self.idx_node(root)?, 0)];
-        while let Some(item) = stack.pop() {
-            match item {
-                Item::Leaf(leaf) => {
-                    count += 1;
-                    visit(leaf)?;
+    ) -> Result<(usize, u64)> {
+        let mut stack = vec![(root, None)];
+        let mut seen = std::collections::HashSet::new();
+        let mut previous = None;
+        let mut bytes = 0;
+        let mut count = 0;
+        while let Some((br, parent_level)) = stack.pop() {
+            if let Some(g) = geometry {
+                if !(g.main_first()..g.leb_cnt).contains(&br.lnum)
+                    || br.offs > g.leb_size
+                    || br.len > g.leb_size - br.offs
+                {
+                    return Err(Error::BadNode(format!("branch outside main area: {br:?}")));
                 }
-                Item::Idx(node, next) => {
-                    if next < node.branches.len() {
-                        stack.push(Item::Idx(node.clone(), next + 1));
-                        let br = node.branches[next];
-                        if node.level == 0 {
-                            stack.push(Item::Leaf(LeafRef {
-                                lnum: br.lnum,
-                                offs: br.offs,
-                                len: br.len,
-                                key: br.key,
-                            }));
-                        } else {
-                            let child = self.idx_node(br)?;
-                            if child.level != node.level - 1 {
-                                return Err(Error::BadNode(format!(
-                                    "index level mismatch: {} != {}",
-                                    child.level,
-                                    node.level - 1
-                                )));
-                            }
-                            stack.push(Item::Idx(child, 0));
-                        }
+            }
+            if parent_level == Some(0) {
+                if let Some(key) = previous {
+                    check_order(key, br.key)?;
+                }
+                previous = Some(br.key);
+                if lower.is_none_or(|key| br.key >= key) {
+                    count += 1;
+                    visit(LeafRef {
+                        lnum: br.lnum,
+                        offs: br.offs,
+                        len: br.len,
+                        key: br.key,
+                    })?;
+                    if lower.is_some() {
+                        break;
                     }
                 }
-            }
-        }
-        Ok(count)
-    }
-
-    /// Find a leaf by key (an exact match). On a dent hash collision this
-    /// returns the first leaf with the given key — keep enumerating via
-    /// [`Tnc::next_leaf`].
-    pub fn lookup(&self, root: Branch, key: &Key) -> Result<Option<LeafRef>> {
-        let mut cur = root;
-        loop {
-            let node = self.idx_node(cur)?;
-            // Branches are sorted by key: take the last branch with a key
-            // <= the wanted one.
-            let mut best: Option<Branch> = None;
-            for br in &node.branches {
-                match br.key.cmp(key) {
-                    std::cmp::Ordering::Less | std::cmp::Ordering::Equal => best = Some(*br),
-                    std::cmp::Ordering::Greater => break,
-                }
-            }
-            let Some(br) = best else { return Ok(None) };
-            if node.level == 0 {
-                return if br.key == *key {
-                    Ok(Some(LeafRef {
-                        lnum: br.lnum,
-                        offs: br.offs,
-                        len: br.len,
-                        key: br.key,
-                    }))
-                } else {
-                    Ok(None)
-                };
-            }
-            cur = br;
-        }
-    }
-
-    /// The first leaf with a key >= `after` (in-order) — for enumerating
-    /// dent collisions and iterating over ranges.
-    pub fn next_leaf(&self, root: Branch, after: &Key) -> Result<Option<LeafRef>> {
-        let mut stack: Vec<(IdxNode, usize)> = vec![(self.idx_node(root)?, 0)];
-        while let Some((node, ref mut next)) = stack.last_mut() {
-            if *next >= node.branches.len() {
-                stack.pop();
                 continue;
             }
-            let i = *next;
-            *next += 1;
-            let br = node.branches[i];
-            if node.level == 0 {
-                if br.key >= *after {
-                    return Ok(Some(LeafRef {
-                        lnum: br.lnum,
-                        offs: br.offs,
-                        len: br.len,
-                        key: br.key,
-                    }));
-                }
-            } else if br.key >= *after || i + 1 == node.branches.len() {
-                let child = self.idx_node(br)?;
-                stack.push((child, 0));
+            if !seen.insert((br.lnum, br.offs)) {
+                return Err(Error::BadNode("repeated index node".into()));
             }
+            let node = self.idx_node(br)?;
+            if parent_level.is_some_and(|level| level != node.level + 1)
+                || geometry.is_some_and(|g| u32::from(node.child_cnt) > g.fanout)
+            {
+                return Err(Error::BadNode("invalid index level or fanout".into()));
+            }
+            bytes += u64::from(br.len).next_multiple_of(8);
+            let skip = lower.map_or(0, |key| {
+                node.branches
+                    .partition_point(|b| b.key < key)
+                    .saturating_sub(1)
+            });
+            stack.extend(
+                node.branches[skip..]
+                    .iter()
+                    .rev()
+                    .map(|b| (*b, Some(node.level))),
+            );
         }
-        Ok(None)
+        Ok((count, bytes))
     }
+
+    /// First leaf with this exact key in index order. For named lookups
+    /// use the directory API, which disambiguates hash collisions.
+    pub fn lookup(&self, root: Branch, key: &Key) -> Result<Option<LeafRef>> {
+        Ok(self.next_leaf(root, key)?.filter(|leaf| leaf.key == *key))
+    }
+
+    /// First leaf with a key greater than or equal to `after`.
+    pub fn next_leaf(&self, root: Branch, after: &Key) -> Result<Option<LeafRef>> {
+        let mut result = None;
+        self.traverse(root, None, Some(*after), |leaf| {
+            result = Some(leaf);
+            Ok(())
+        })?;
+        Ok(result)
+    }
+}
+
+fn check_order(left: Key, right: Key) -> Result<()> {
+    if left > right || (left == right && !matches!(left.ty(), UBIFS_DENT_KEY | UBIFS_XENT_KEY)) {
+        return Err(Error::BadNode(format!(
+            "invalid index key order: {left:?}, {right:?}"
+        )));
+    }
+    Ok(())
 }

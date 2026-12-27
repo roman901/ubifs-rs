@@ -23,21 +23,13 @@ use crate::walk::{LinkGroup, Plan};
 
 /// The default compression picked by [`Options::new`], mirroring
 /// mkfs.ubifs ("LZO if built with LZO, else ZLIB, else none").
-#[cfg(feature = "lzo")]
-pub const DEFAULT_COMPR: Compr = Compr::Lzo;
-#[cfg(all(not(feature = "lzo"), feature = "zlib"))]
-pub const DEFAULT_COMPR: Compr = Compr::Zlib;
-#[cfg(not(any(feature = "lzo", feature = "zlib")))]
-pub const DEFAULT_COMPR: Compr = Compr::None;
-
-/// The compression used for a per-file "compress me" flag when the
-/// volume default is none (add_file: LZO if built with it, else ZLIB).
-#[cfg(feature = "lzo")]
-const PER_FILE_COMPR: Compr = Compr::Lzo;
-#[cfg(all(not(feature = "lzo"), feature = "zlib"))]
-const PER_FILE_COMPR: Compr = Compr::Zlib;
-#[cfg(not(any(feature = "lzo", feature = "zlib")))]
-const PER_FILE_COMPR: Compr = Compr::None;
+pub const DEFAULT_COMPR: Compr = if cfg!(feature = "lzo") {
+    Compr::Lzo
+} else if cfg!(feature = "zlib") {
+    Compr::Zlib
+} else {
+    Compr::None
+};
 
 /// mkfs options — a mirror of the mkfs.ubifs command line.
 #[derive(Debug, Clone)]
@@ -118,6 +110,12 @@ impl Options {
 
     /// Validation, as in `validate_options`.
     pub fn validate(&self) -> Result<()> {
+        if !matches!(self.fmt_version, 4 | 5) || self.ro_compat_version != 0 {
+            return Err(Error::Unsupported(format!(
+                "format {}/{}",
+                self.fmt_version, self.ro_compat_version
+            )));
+        }
         if !self.min_io_size.is_power_of_two() {
             return Err(Error::BadGeometry(
                 "min. I/O unit size must be power of 2".into(),
@@ -145,8 +143,22 @@ impl Options {
         if self.leb_size > UBIFS_MAX_LEB_SZ {
             return Err(Error::BadGeometry("too large LEB size".into()));
         }
-        if self.max_leb_cnt < UBIFS_MIN_LEB_CNT {
-            return Err(Error::BadGeometry("too low max. count of LEBs".into()));
+        if !(UBIFS_MIN_LEB_CNT..=i32::MAX as u32).contains(&self.max_leb_cnt) {
+            return Err(Error::BadGeometry("invalid max. count of LEBs".into()));
+        }
+        if self.min_io_size > self.leb_size - UBIFS_SB_NODE_SZ as u32 {
+            return Err(Error::BadGeometry("no space after superblock".into()));
+        }
+        let fixed = u64::from(UBIFS_LOG_LNUM)
+            + u64::from(self.orph_lebs)
+            + u64::from(self.log_lebs.unwrap_or(UBIFS_MIN_LOG_LEBS))
+            + u64::from(UBIFS_MIN_LPT_LEBS);
+        if fixed + 3 > u64::from(self.max_leb_cnt)
+            || self.max_bud_bytes.is_some_and(|n| n > i64::MAX as u64)
+            || self.lsave_cnt > 256 && self.lsave_cnt > self.max_leb_cnt
+            || !(1..=1_000_000_000).contains(&self.time_gran)
+        {
+            return Err(Error::BadGeometry("invalid area or journal size".into()));
         }
         if self.fanout < UBIFS_MIN_FANOUT {
             return Err(Error::BadGeometry("too low fanout".into()));
@@ -209,7 +221,7 @@ fn add_space_overhead(size: u64, fanout: u32) -> u64 {
     let max_idx_node_sz = idx_node_sz(fanout as usize);
     let f = if fanout > 3 { fanout >> 1 } else { 2 };
     let factor = UBIFS_MAX_DATA_NODE_SZ as u64 + ((max_idx_node_sz as u64 * 3) / (f as u64 - 1));
-    size * factor / UBIFS_BLOCK_SIZE as u64
+    (u128::from(size) * u128::from(factor) / UBIFS_BLOCK_SIZE as u128) as u64
 }
 
 /// A finished image: the LEB contents (None — an empty 0xFF LEB upon
@@ -229,8 +241,8 @@ impl Image {
     pub fn to_vec(&self) -> Vec<u8> {
         let leb_size = self.geometry.leb_size as usize;
         let mut out = Vec::with_capacity(self.geometry.leb_cnt as usize * leb_size);
-        for i in 0..self.geometry.leb_cnt as usize {
-            match &self.lebs[i] {
+        for leb in &self.lebs[..self.geometry.leb_cnt as usize] {
+            match leb {
                 Some(v) => out.extend_from_slice(v),
                 None => out.resize(out.len() + leb_size, 0xFF),
             }
@@ -296,11 +308,13 @@ pub fn mkfs_plan(plan: &Plan, opts: &Options) -> Result<Image> {
     };
     let log_lebs = match opts.log_lebs {
         Some(v) => v,
-        None => geometry::calc_min_log_lebs(opts.leb_size, opts.min_io_size, max_bud, 1) + 2,
+        None => geometry::calc_min_log_lebs(opts.leb_size, opts.min_io_size, max_bud, 1)
+            .saturating_add(2),
     };
     let min_io_size = opts.min_io_size.max(8); // as in get_options()
-    let mut main_lebs =
-        opts.max_leb_cnt - UBIFS_SB_LEBS - UBIFS_MST_LEBS - log_lebs - opts.orph_lebs;
+    let mut main_lebs = (opts.max_leb_cnt - UBIFS_LOG_LNUM - opts.orph_lebs)
+        .checked_sub(log_lebs)
+        .ok_or_else(|| Error::BadGeometry("no space for log".into()))?;
     let base = Geometry {
         min_io_size,
         leb_size: opts.leb_size,
@@ -326,6 +340,9 @@ pub fn mkfs_plan(plan: &Plan, opts: &Options) -> Result<Image> {
     }
     if opts.space_fixup {
         flags |= UBIFS_FLG_SPACE_FIXUP;
+    }
+    if opts.fmt_version == 5 {
+        flags |= UBIFS_FLG_DOUBLE_HASH;
     }
     geom.flags = flags;
     let main_first = geom.main_first() as usize;
@@ -364,6 +381,7 @@ pub fn mkfs_plan(plan: &Plan, opts: &Options) -> Result<Image> {
         favor_percent: opts.favor_percent,
         squash_uids: opts.squash_uids,
         keyhash: opts.keyhash,
+        double_hash: opts.fmt_version == 5,
         inum_by_path: HashMap::new(),
         deferred_nodes: HashMap::new(),
         deferred_paths,
@@ -535,6 +553,7 @@ struct State {
     favor_percent: u32,
     squash_uids: bool,
     keyhash: KeyHash,
+    double_hash: bool,
     /// Tree path → (inum, itype) of every already-allocated node, for
     /// hard-link resolution.
     inum_by_path: HashMap<Vec<String>, (u32, u8)>,
@@ -553,7 +572,11 @@ impl State {
 
     /// `write_empty_leb`.
     fn write_empty_leb(&mut self, lnum: u32) -> Result<()> {
-        self.lebs[lnum as usize] = Some(vec![0xFF; self.leb_size]);
+        let dest = self
+            .lebs
+            .get_mut(lnum as usize)
+            .ok_or_else(|| Error::Overflow(format!("no space for empty LEB {lnum}")))?;
+        *dest = Some(vec![0xFF; self.leb_size]);
         Ok(())
     }
 
@@ -640,6 +663,12 @@ impl State {
         let len = node.len();
         if len > self.leb_size - self.head_offs {
             self.flush_nodes()?;
+        }
+        if self.head_lnum >= self.lebs.len() || len > self.leb_size {
+            return Err(Error::Overflow(format!(
+                "no space for node in LEB {}",
+                self.head_lnum
+            )));
         }
         let lnum = self.head_lnum as u32;
         let offs = self.head_offs as u32;
@@ -799,7 +828,7 @@ impl State {
                 // COMPR_FL with -x none means "compress this file".
                 let use_compr =
                     if self.default_compr == Compr::None && ino.flags & UBIFS_COMPR_FL != 0 {
-                        PER_FILE_COMPR
+                        DEFAULT_COMPR
                     } else {
                         self.default_compr
                     };
@@ -969,7 +998,14 @@ impl State {
         let dent = DentNode {
             key,
             inum: inum as u64,
-            cookie: 0,
+            // Fresh cookies for this image. Per-entry sequence numbers
+            // distinguish names even when they share the same primary hash.
+            cookie: if self.double_hash {
+                u32::try_from(self.max_sqnum + 1)
+                    .map_err(|_| Error::Overflow("directory cookie".into()))?
+            } else {
+                0
+            },
             itype,
             name: name.as_bytes().to_vec(),
         };

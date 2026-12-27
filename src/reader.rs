@@ -4,16 +4,15 @@
 //!
 //! The volume is opened at its *post-replay* state: the committed index
 //! overlaid with the journal (buds referenced by the log) and the
-//! orphan deletions, exactly like the kernel mounts an unclean volume —
-//! and, being idempotent for the current commit's log, also exactly
-//! like a clean mount.
+//! orphan deletions. An ambiguous master or a journal error fails the
+//! open instead of silently returning an earlier committed view.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::compress::decompress;
 use crate::error::{Error, Result};
 use crate::geometry::Geometry;
-use crate::journal::{self, JournalNode};
+use crate::journal::{self, JournalEntry, JournalNode};
 use crate::key::Key;
 use crate::lpt::{read_lprops, Lprops};
 use crate::media::*;
@@ -38,7 +37,7 @@ pub struct Ubifs {
     collected: Collected,
     /// The parsed journal (log + buds), when present.
     pub journal: Option<journal::Journal>,
-    /// The inodes deleted via the orphan area.
+    /// Inodes listed in the orphan area. A re-linked inode survives replay.
     pub orphan_inums: Vec<u32>,
 }
 
@@ -64,10 +63,18 @@ struct Collected {
     dents: BTreeMap<u32, Vec<(u64, DentNode)>>,
     data: BTreeMap<u32, BTreeMap<u32, Vec<u8>>>,
     /// Host inum → xattrs in original write order.
-    xattrs: BTreeMap<u32, Vec<(String, Vec<u8>)>>,
+    xattrs: BTreeMap<u32, Vec<(Vec<u8>, u32)>>,
     /// Raw xent stream (position, host, name, attr inum) — the input of
     /// the xattrs map, so journal xents can extend it.
-    raw_xents: Vec<(u64, u32, String, u32)>,
+    raw_xents: Vec<(u64, u32, Vec<u8>, u32)>,
+}
+
+// Linux names are byte strings. The public tree uses String, so a
+// replacement character could silently merge two distinct names.
+fn tree_name(bytes: &[u8]) -> Result<String> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| Error::Unsupported("non-UTF-8 entry name in a string-based tree".into()))
 }
 
 impl Ubifs {
@@ -75,6 +82,17 @@ impl Ubifs {
     /// totals (as in `lpt_init_rd` + the mount checks), walk the index
     /// and replay the journal on top.
     pub fn new(lebs: Vec<Option<Vec<u8>>>) -> Result<Ubifs> {
+        Self::open(lebs, None)
+    }
+
+    /// Open with an upper bound from the UBI volume table. Validate both
+    /// stored sizes before allocating the per-LEB property table. This
+    /// limit is independent of the last mapped (non-erased) LEB.
+    pub fn new_with_volume_size(lebs: Vec<Option<Vec<u8>>>, reserved_pebs: u32) -> Result<Ubifs> {
+        Self::open(lebs, Some(reserved_pebs))
+    }
+
+    fn open(lebs: Vec<Option<Vec<u8>>>, limit: Option<u32>) -> Result<Ubifs> {
         let leb = |lnum: u32| -> Result<&Vec<u8>> {
             lebs.get(lnum as usize)
                 .and_then(|l| l.as_ref())
@@ -85,60 +103,25 @@ impl Ubifs {
         expect_type(sb_node[20], UBIFS_SB_NODE, "leb 0")?;
         let superblock = Superblock::parse(sb_node)?;
 
-        // fsck.ubifs refuses authenticated volumes; encrypted (format 5)
-        // volumes are not supported by this reader either.
-        if superblock.flags & UBIFS_FLG_AUTHENTICATION != 0 {
-            return Err(Error::Unsupported(
-                "authenticated volumes are not supported".into(),
-            ));
-        }
-        if superblock.flags & (UBIFS_FLG_ENCRYPTION | UBIFS_FLG_DOUBLE_HASH) != 0 {
-            return Err(Error::Unsupported(
-                "encrypted (format 5) volumes are not supported".into(),
-            ));
-        }
+        superblock.check_features()?;
 
-        // The current master: LEB 1, on failure LEB 2 (UBIFS_MST_LEBS = 2).
-        let master = (|| -> Result<Master> {
-            for lnum in [UBIFS_MST_LNUM, UBIFS_MST_LNUM + 1] {
-                let Ok(l) = leb(lnum) else { continue };
-                let Ok((node, _)) = parse_node(l, l.len(), "master") else {
-                    continue;
-                };
-                if node[20] != UBIFS_MST_NODE {
-                    continue;
-                }
-                if let Ok(m) = Master::parse(node) {
-                    return Ok(m);
-                }
-            }
-            Err(Error::MissingData("no valid master node".into()))
-        })()?;
-
-        // Geometry: the parameters come from the SB, leb_cnt from the
-        // master (the actual volume state, as at mount time).
-        let geometry = Geometry {
-            min_io_size: superblock.min_io_size,
-            leb_size: superblock.leb_size,
-            leb_cnt: master.leb_cnt,
-            max_leb_cnt: superblock.max_leb_cnt,
-            max_bud_bytes: superblock.max_bud_bytes,
-            log_lebs: superblock.log_lebs,
-            lpt_lebs: superblock.lpt_lebs,
-            orph_lebs: superblock.orph_lebs,
-            jhead_cnt: superblock.jhead_cnt,
-            fanout: superblock.fanout,
-            lsave_cnt: superblock.lsave_cnt,
-            fmt_version: superblock.fmt_version,
-            default_compr: superblock.default_compr,
-            flags: superblock.flags,
-            uuid: superblock.uuid,
-            ro_compat_version: superblock.ro_compat_version,
-        };
+        let master = crate::master::select(&lebs, &superblock)?;
+        if limit.is_some_and(|n| master.leb_cnt > n || superblock.leb_cnt > n) {
+            return Err(Error::BadGeometry("filesystem exceeds UBI volume".into()));
+        }
+        let geometry = Geometry::from_media(&superblock, &master)?;
+        if lebs
+            .iter()
+            .flatten()
+            .any(|leb| leb.len() != geometry.leb_size as usize)
+        {
+            return Err(Error::BadGeometry("inconsistent mapped LEB size".into()));
+        }
 
         // The LPT: main-area lprops + a cross-check against the master
         // totals.
         let lptg = geometry.lpt();
+        crate::lpt::validate_tables(&lebs, &geometry, &lptg, &master, false)?;
         let lprops = read_lprops(
             &lebs,
             &lptg,
@@ -185,13 +168,14 @@ impl Ubifs {
         // Walk the committed index.
         let tnc = Tnc::new(&lebs);
         let mut leaves = Vec::new();
-        tnc.walk(
+        tnc.walk_volume(
             Branch {
                 lnum: master.root_lnum,
                 offs: master.root_offs,
                 len: master.root_len,
                 key: Key::default(),
             },
+            &geometry,
             |leaf| {
                 leaves.push(leaf);
                 Ok(())
@@ -199,32 +183,45 @@ impl Ubifs {
         )?;
 
         // The journal and the orphan area.
-        let jrn = match journal::parse(
+        let jrn = journal::parse(
             &lebs,
             &master,
             geometry.log_lebs,
             geometry.leb_size as usize,
-        ) {
-            Ok(j) => Some(j),
-            Err(e) => {
-                if std::env::var_os("UBIFS_DEBUG_JOURNAL").is_some() {
-                    eprintln!("journal parse failed: {e}");
-                }
-                None
-            }
+        )?;
+        let recover = master.flags & UBIFS_MST_DIRTY != 0;
+        let orphan_inums = if recover {
+            journal::orphans(&lebs, &master, geometry.lpt_last() + 1, geometry.orph_lebs)?
+        } else {
+            Vec::new()
         };
-        let orph_first = geometry.lpt_last() + 1;
-        let orphan_inums =
-            journal::orphans(&lebs, &master, orph_first, geometry.orph_lebs).unwrap_or_default();
 
-        // The post-replay view.
+        // GC can erase a committed leaf after its replacement reaches
+        // the journal. Only materialize leaves the replay still needs.
+        let mut events: Vec<_> = jrn.entries.iter().collect();
+        events.sort_unstable_by_key(|e| e.sqnum);
+        if events.windows(2).any(|w| w[0].sqnum == w[1].sqnum) {
+            return Err(Error::BadNode("duplicate journal sequence number".into()));
+        }
+        let mut obsolete = Obsolete::new(&events);
+        // Linux checks the effective inode before killing an orphan.
+        // A committed inode may have been re-linked with linkat(2).
+        let orphans: HashSet<_> = orphan_inums.iter().copied().collect();
         let mut collected = Collected::default();
         for leaf in &leaves {
-            collect_leaf(&lebs, *leaf, &mut collected)?;
+            if !obsolete.contains(leaf.key) {
+                collect_leaf(&tnc, *leaf, &mut collected)?;
+                let id = leaf.key.inum;
+                if leaf.key == Key::ino(id)
+                    && orphans.contains(&id)
+                    && collected.inos.get(&id).is_some_and(|ino| ino.nlink == 0)
+                {
+                    // Inode keys precede the other keys for this inode.
+                    obsolete.inodes.insert(id);
+                }
+            }
         }
-        if let Some(jrn) = &jrn {
-            apply_overlay(&mut collected, jrn, &orphan_inums)?;
-        }
+        apply_overlay(&mut collected, &events, &obsolete.inodes, recover)?;
         collected.finish();
 
         Ok(Ubifs {
@@ -235,7 +232,7 @@ impl Ubifs {
             lprops,
             leaves,
             collected,
-            journal: jrn,
+            journal: Some(jrn),
             orphan_inums,
         })
     }
@@ -243,21 +240,7 @@ impl Ubifs {
     /// Read the raw bytes of a committed-index leaf (the whole node,
     /// verified).
     pub fn leaf_node(&self, leaf: LeafRef) -> Result<Vec<u8>> {
-        let leb = self
-            .lebs
-            .get(leaf.lnum as usize)
-            .and_then(|l| l.as_deref())
-            .ok_or_else(|| Error::MissingData(format!("leb {} is unmapped", leaf.lnum)))?;
-        let offs = leaf.offs as usize;
-        let len = leaf.len as usize;
-        if offs + len > leb.len() {
-            return Err(Error::BadNode(format!(
-                "leaf at {}:{} overruns leb",
-                leaf.lnum, leaf.offs
-            )));
-        }
-        let (node, _) = parse_node(&leb[offs..], len, "leaf node")?;
-        Ok(node.to_vec())
+        Tnc::new(&self.lebs).leaf_node(leaf)
     }
 
     /// The main-area lprops (after the totals cross-check).
@@ -284,20 +267,16 @@ impl Ubifs {
 
     /// All dents of directory `dir_inum`, sorted by name.
     pub fn dir_entries(&self, dir_inum: u32) -> Result<Vec<Dirent>> {
-        let mut out: Vec<Dirent> = self
-            .collected
-            .dents
-            .get(&dir_inum)
-            .map(|list| {
-                list.iter()
-                    .map(|(_, dent)| Dirent {
-                        name: String::from_utf8_lossy(&dent.name).into_owned(),
-                        inum: dent.inum as u32,
-                        itype: dent.itype,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut out = Vec::new();
+        if let Some(list) = self.collected.dents.get(&dir_inum) {
+            for (_, dent) in list {
+                out.push(Dirent {
+                    name: tree_name(&dent.name)?,
+                    inum: dent.inum as u32,
+                    itype: dent.itype,
+                });
+            }
+        }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
@@ -317,11 +296,20 @@ impl Ubifs {
 
     /// Read the contents of a file (blocks of 4 KiB, with decompression).
     pub fn read_file(&self, inum: u32, size: u64) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; size as usize];
+        let len = usize::try_from(size).map_err(|_| Error::Overflow("file size".into()))?;
+        if size > UBIFS_MAX_INODE_SIZE {
+            return Err(Error::Overflow("file exceeds simple key space".into()));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| Error::Overflow("file too large to materialize".into()))?;
+        out.resize(len, 0);
         if let Some(blocks) = self.collected.data.get(&inum) {
             for (block, chunk) in blocks {
-                let off = *block as usize * UBIFS_BLOCK_SIZE;
-                if off + chunk.len() > out.len() {
+                let off = (*block as usize)
+                    .checked_mul(UBIFS_BLOCK_SIZE)
+                    .ok_or_else(|| Error::Overflow("block offset".into()))?;
+                if off > out.len() || chunk.len() > out.len() - off {
                     return Err(Error::BadNode(format!(
                         "data block {block} overruns file size {size}"
                     )));
@@ -373,9 +361,8 @@ impl Ubifs {
         Ok(crate::walk::Plan { root, link_groups })
     }
 
-    /// Assemble the tree of `inum` at `path`. In `plan_mode`, already
-    /// visited non-directories become [`Kind::Hardlink`] markers and
-    /// `visited` records the first-occurrence path of every non-dir.
+    /// Record the first path of each inode. Subsequent occurrences of
+    /// non-directories become [`Kind::Hardlink`] markers in plan mode.
     fn assemble(
         &self,
         inum: u32,
@@ -391,6 +378,13 @@ impl Ubifs {
         if ino.flags & UBIFS_XATTR_FL != 0 && inum != UBIFS_ROOT_INO {
             return Err(Error::NotFound(format!("inode {inum} is an xattr inode")));
         }
+        let mut xattrs = Vec::new();
+        if let Some(list) = c.xattrs.get(&inum) {
+            for (name, attr) in list {
+                let value = c.attr_inode(*attr)?;
+                xattrs.push((tree_name(name)?, value.data.clone()));
+            }
+        }
         let base = Inode {
             mode: ino.mode,
             uid: ino.uid,
@@ -403,25 +397,29 @@ impl Ubifs {
             mtime_nsec: ino.mtime_nsec,
             nlink: ino.nlink,
             flags: ino.flags,
-            xattrs: c.xattrs.get(&inum).cloned().unwrap_or_default(),
+            xattrs,
             kind: Kind::Dir(vec![]),
         };
         let is_dir = ino.mode & 0o170000 == 0o040000;
-        if !is_dir && inum != UBIFS_ROOT_INO {
-            visited.entry(inum).or_insert_with(|| path.to_vec());
+        if is_dir && visited.contains_key(&inum) {
+            return Err(Error::BadNode(format!("repeated directory inode {inum}")));
         }
+        visited.entry(inum).or_insert_with(|| path.to_vec());
         let kind = match ino.mode & 0o170000 {
             0o040000 => {
                 let mut children = Vec::new();
                 if let Some(list) = c.dents.get(&inum) {
                     for (_, dent) in list {
                         let child_inum = dent.inum as u32;
-                        let name = String::from_utf8_lossy(&dent.name).into_owned();
+                        let name = tree_name(&dent.name)?;
                         if plan_mode && visited.contains_key(&child_inum) {
-                            // A later hard-link occurrence (or a
-                            // self-referencing loop): only a marker.
                             let target = visited[&child_inum].clone();
-                            let mode = c.inos.get(&child_inum).map(|i| i.mode).unwrap_or(0);
+                            let mode = c.inos[&child_inum].mode;
+                            if mode & 0o170000 == 0o040000 {
+                                return Err(Error::BadNode(format!(
+                                    "repeated directory inode {child_inum}"
+                                )));
+                            }
                             children
                                 .push((name, Inode::with_kind(mode, Kind::Hardlink { target })));
                             continue;
@@ -434,28 +432,14 @@ impl Ubifs {
                 }
                 Kind::Dir(children)
             }
-            0o100000 => {
-                let mut content = vec![0u8; ino.size as usize];
-                if let Some(blocks) = c.data.get(&inum) {
-                    for (block, chunk) in blocks {
-                        let off = *block as usize * UBIFS_BLOCK_SIZE;
-                        if off + chunk.len() > content.len() {
-                            return Err(Error::BadNode(format!(
-                                "data block {block} overruns file size {}",
-                                ino.size
-                            )));
-                        }
-                        content[off..off + chunk.len()].copy_from_slice(chunk);
-                    }
-                }
-                Kind::File(content)
-            }
+            0o100000 => Kind::File(self.read_file(inum, ino.size)?),
             0o120000 => Kind::Symlink(ino.data.clone()),
             0o020000 | 0o060000 => {
-                let mut rdev = 0u64;
-                if ino.data.len() >= 8 {
-                    rdev = u64::from_le_bytes(ino.data[..8].try_into().unwrap());
-                }
+                let rdev = match ino.data.len() {
+                    4 => u64::from(le32(&ino.data, 0)),
+                    8 => le64(&ino.data, 0),
+                    _ => return Err(Error::BadNode(format!("invalid device inode {inum}"))),
+                };
                 Kind::Dev { rdev }
             }
             0o010000 => Kind::Fifo,
@@ -471,8 +455,28 @@ impl Ubifs {
     /// sizes.
     pub fn verify(&self) -> Result<()> {
         let c = &self.collected;
-        for list in c.dents.values() {
+        let is_dir = |id| {
+            c.inos
+                .get(&id)
+                .is_some_and(|ino| ino.mode & 0o170000 == 0o040000)
+        };
+        if !is_dir(UBIFS_ROOT_INO) {
+            return Err(Error::BadNode("missing or invalid root directory".into()));
+        }
+        for (&parent, list) in &c.dents {
+            if !list.is_empty() && !is_dir(parent) {
+                return Err(Error::BadNode(format!("invalid parent directory {parent}")));
+            }
+            let mut names = HashSet::new();
             for (_, dent) in list {
+                if !names.insert(&dent.name)
+                    || dent.name.contains(&b'/')
+                    || matches!(dent.name.as_slice(), b"." | b"..")
+                {
+                    return Err(Error::BadNode(format!(
+                        "invalid or duplicate name in {parent}"
+                    )));
+                }
                 if !c.inos.contains_key(&(dent.inum as u32)) {
                     return Err(Error::NotFound(format!(
                         "dent {:?} targets missing inode {}",
@@ -480,6 +484,14 @@ impl Ubifs {
                         dent.inum
                     )));
                 }
+            }
+        }
+        for (host, list) in &c.xattrs {
+            if !c.inos.contains_key(host) {
+                return Err(Error::NotFound(format!("xattr on missing inode {host}")));
+            }
+            for (_, attr) in list {
+                c.attr_inode(*attr)?;
             }
         }
         for (inum, blocks) in &c.data {
@@ -504,20 +516,9 @@ impl Ubifs {
 
 /// Gather one committed-index leaf into the working maps. Dents and
 /// xents keep their on-flash position — the original mkfs write order.
-fn collect_leaf(lebs: &[Option<Vec<u8>>], leaf: LeafRef, c: &mut Collected) -> Result<()> {
-    let leb = lebs
-        .get(leaf.lnum as usize)
-        .and_then(|l| l.as_deref())
-        .ok_or_else(|| Error::MissingData(format!("leb {} is unmapped", leaf.lnum)))?;
-    let offs = leaf.offs as usize;
-    let len = leaf.len as usize;
-    if offs + len > leb.len() {
-        return Err(Error::BadNode(format!(
-            "leaf at {}:{} overruns leb",
-            leaf.lnum, leaf.offs
-        )));
-    }
-    let (node, _) = parse_node(&leb[offs..], len, "leaf node")?;
+fn collect_leaf(tnc: &Tnc, leaf: LeafRef, c: &mut Collected) -> Result<()> {
+    let bytes = tnc.leaf_node(leaf)?;
+    let node = bytes.as_slice();
     let pos = (leaf.lnum as u64) << 32 | leaf.offs as u64;
     match node[20] {
         UBIFS_INO_NODE => {
@@ -539,12 +540,8 @@ fn collect_leaf(lebs: &[Option<Vec<u8>>], leaf: LeafRef, c: &mut Collected) -> R
         }
         UBIFS_XENT_NODE => {
             let xent = DentNode::parse(node)?;
-            c.raw_xents.push((
-                pos,
-                xent.key.inum,
-                String::from_utf8_lossy(&xent.name).into_owned(),
-                xent.inum as u32,
-            ));
+            c.raw_xents
+                .push((pos, xent.key.inum, xent.name, xent.inum as u32));
         }
         t => return Err(Error::BadNode(format!("unexpected leaf type {t}"))),
     }
@@ -552,6 +549,13 @@ fn collect_leaf(lebs: &[Option<Vec<u8>>], leaf: LeafRef, c: &mut Collected) -> R
 }
 
 impl Collected {
+    fn attr_inode(&self, attr: u32) -> Result<&InoNode> {
+        self.inos
+            .get(&attr)
+            .filter(|i| i.flags & UBIFS_XATTR_FL != 0)
+            .ok_or_else(|| Error::BadNode(format!("missing or invalid xattr inode {attr}")))
+    }
+
     /// Sort the per-parent dent lists into the original write order and
     /// build the xattrs map from the raw xent stream (position order =
     /// the original write order, journal entries appended after the
@@ -567,158 +571,156 @@ impl Collected {
         self.raw_xents.sort_by_key(|(pos, _, _, _)| *pos);
         let raw = std::mem::take(&mut self.raw_xents);
         for (_, host, name, attr_inum) in raw {
-            let value = self
-                .inos
-                .get(&attr_inum)
-                .map(|ino| ino.data.clone())
-                .unwrap_or_default();
             let list = self.xattrs.entry(host).or_default();
             // A same-named journal xattr replaces the committed value.
             list.retain(|(n, _)| *n != name);
-            list.push((name, value));
+            list.push((name, attr_inum));
         }
     }
 }
 
-/// Apply the journal overlay: orphans first, then the per-key
-/// max-sqnum-winning entries, then truncations.
-fn apply_overlay(c: &mut Collected, j: &journal::Journal, orphan_inums: &[u32]) -> Result<()> {
-    // Orphans and nlink-0 journal inodes: every key of the inode dies.
-    let mut dead: HashSet<u32> = orphan_inums.iter().copied().collect();
+// A hashed key alone never proves that a particular name was replaced.
+// Keep all committed collision candidates until we can compare names.
+#[derive(Default)]
+struct Obsolete {
+    inodes: HashSet<u32>,
+    replaced: HashSet<Key>,
+    truncated: HashMap<u32, u64>,
+}
 
-    // The winning entry per key (max sqnum).
-    let mut best: BTreeMap<u64, &journal::JournalEntry> = BTreeMap::new();
-    for e in &j.entries {
-        let k = e.key.as_u64();
-        match best.get(&k) {
-            Some(prev) if prev.sqnum >= e.sqnum => {}
-            _ => {
-                best.insert(k, e);
+impl Obsolete {
+    fn new(events: &[&JournalEntry]) -> Self {
+        let mut old = Self::default();
+        for e in events.iter().rev() {
+            match &e.node {
+                JournalNode::Ino(ino) => {
+                    // Only the latest inode decides whether the whole
+                    // object is gone. Earlier zero-link nodes can be
+                    // temporary states of an O_TMPFILE file.
+                    if old.replaced.insert(e.key) && ino.nlink == 0 {
+                        old.inodes.insert(e.key.inum);
+                    }
+                }
+                JournalNode::Data(_) => {
+                    old.replaced.insert(e.key);
+                }
+                JournalNode::Trun { inum, new_size, .. } => {
+                    let end = old.truncated.entry(*inum).or_insert(*new_size);
+                    *end = (*end).min(*new_size);
+                }
+                _ => {}
             }
         }
-    }
-    // Deletion markers whose key no longer has a live writer also mark
-    // the TARGET inum dead (kernel: last_reference handling) — only when
-    // the deletion is the winner.
-    for e in best.values() {
-        if let JournalNode::Ino(ino) = &e.node {
-            if ino.nlink == 0 {
-                dead.insert(ino.key.inum);
-            }
-        }
+        old
     }
 
-    // Winning truncations per inum (max sqnum).
-    let mut truns: HashMap<u32, (u64, u64)> = HashMap::new(); // inum -> (sqnum, new_size)
-    for e in best.values() {
-        if let JournalNode::Trun { inum, new_size, .. } = &e.node {
-            let t = truns.entry(*inum).or_insert((0, 0));
-            if e.sqnum > t.0 {
-                *t = (e.sqnum, *new_size);
-            }
-        }
+    fn contains(&self, key: Key) -> bool {
+        self.inodes.contains(&key.inum)
+            || self.replaced.contains(&key)
+            || (key.ty() == crate::key::UBIFS_DATA_KEY
+                && self.truncated.get(&key.inum).is_some_and(|&end| {
+                    u64::from(key.block_or_hash) * UBIFS_BLOCK_SIZE as u64 >= end
+                }))
     }
+}
 
-    // Apply the winning entries.
-    for e in best.values() {
-        if let JournalNode::Trun { .. } = &e.node {
-            continue; // applied below
+/// Replay in global sequence order across all heads. Truncations and
+/// inode updates share an inum but never supersede each other. Directory
+/// and xattr keys identify hash buckets, not unique names.
+fn apply_overlay(
+    c: &mut Collected,
+    events: &[&JournalEntry],
+    dead: &HashSet<u32>,
+    recover: bool,
+) -> Result<()> {
+    // recovery.c: a DATA node may reach flash before the inode carrying
+    // its new size. Only journal writes contribute to this high water mark.
+    let mut sizes: HashMap<u32, u64> = HashMap::new();
+    let base = u64::MAX - events.len() as u64;
+    for (i, e) in events.iter().enumerate() {
+        let pos = base + i as u64;
+        let host = e.key.inum;
+        if dead.contains(&host) {
+            continue;
         }
         match &e.node {
             JournalNode::Ino(ino) => {
-                if dead.contains(&ino.key.inum) {
-                    continue;
+                if ino.nlink == 0 {
+                    sizes.remove(&host);
+                } else {
+                    sizes.entry(host).or_default();
+                    c.ino_pos.insert(host, pos);
+                    c.inos.insert(host, ino.clone());
                 }
-                c.inos.insert(ino.key.inum, ino.clone());
             }
             JournalNode::Data(dn) => {
-                if dead.contains(&dn.key.inum) {
-                    continue;
-                }
-                // A truncation newer than this block kills it.
-                if let Some((trun_sqnum, new_size)) = truns.get(&dn.key.inum) {
-                    if *trun_sqnum > e.sqnum {
-                        let block = dn.key.block_or_hash as u64;
-                        if block * UBIFS_BLOCK_SIZE as u64 >= *new_size {
-                            continue;
-                        }
-                    }
-                }
+                let end =
+                    u64::from(dn.key.block_or_hash) * UBIFS_BLOCK_SIZE as u64 + u64::from(dn.size);
+                let size = sizes.entry(host).or_default();
+                *size = (*size).max(end);
                 let content = decompress(dn.compr_type, &dn.data, dn.size as usize)?;
                 c.data
-                    .entry(dn.key.inum)
+                    .entry(host)
                     .or_default()
                     .insert(dn.key.block_or_hash, content);
             }
             JournalNode::Dent(dent) => {
-                if dead.contains(&dent.key.inum) {
-                    continue;
-                }
-                let list = c.dents.entry(dent.key.inum).or_default();
-                list.retain(|(_, d)| d.key.as_u64() != e.key.as_u64());
+                let list = c.dents.entry(host).or_default();
+                list.retain(|(_, d)| d.name != dent.name);
                 if !e.deletion {
-                    // Journal dents sort after every committed position
-                    // (in sqnum order among themselves).
-                    list.push((u64::MAX - e.sqnum, dent.clone()));
+                    list.push((pos, dent.clone()));
                 }
             }
             JournalNode::Xent(xent) => {
-                if dead.contains(&xent.key.inum) {
-                    continue;
-                }
-                let name = String::from_utf8_lossy(&xent.name).into_owned();
-                if e.deletion {
-                    c.raw_xents.retain(|(_, _, n, _)| *n != name);
-                    c.xattrs
-                        .entry(xent.key.inum)
-                        .or_default()
-                        .retain(|(n, _)| *n != name);
-                } else {
-                    // Journal entries sort after every committed position
-                    // (in sqnum order among themselves).
+                c.raw_xents
+                    .retain(|(_, h, n, _)| *h != host || *n != xent.name);
+                if !e.deletion {
                     c.raw_xents
-                        .push((u64::MAX - e.sqnum, xent.key.inum, name, xent.inum as u32));
+                        .push((pos, host, xent.name.clone(), xent.inum as u32));
                 }
             }
-            JournalNode::Trun { .. } => unreachable!(),
-        }
-    }
-
-    // Truncations: drop the stale tail and fix the inode size unless a
-    // newer inode node already carries it.
-    for (inum, (trun_sqnum, new_size)) in truns {
-        if dead.contains(&inum) {
-            continue;
-        }
-        if let Some(blocks) = c.data.get_mut(&inum) {
-            let keep_blocks = new_size.div_ceil(UBIFS_BLOCK_SIZE as u64) as u32;
-            blocks.retain(|block, _| *block < keep_blocks);
-        }
-        if let Some(ino) = c.inos.get_mut(&inum) {
-            let ino_is_newer = best
-                .get(&Key::ino(inum).as_u64())
-                .map(|e| e.sqnum > trun_sqnum)
-                .unwrap_or(false);
-            if !ino_is_newer && ino.size > new_size {
-                ino.size = new_size;
+            JournalNode::Trun { new_size, .. } => {
+                if let Some(size) = sizes.get_mut(&host) {
+                    *size = *new_size;
+                }
+                // Invalidate only data that predates this event. A later
+                // write may grow the file again, leaving a zero-filled hole.
+                if let Some(blocks) = c.data.get_mut(&host) {
+                    blocks.retain(|&block, chunk| {
+                        let off = block as u64 * UBIFS_BLOCK_SIZE as u64;
+                        if off >= *new_size {
+                            return false;
+                        }
+                        chunk.truncate((*new_size - off).min(UBIFS_BLOCK_SIZE as u64) as usize);
+                        true
+                    });
+                }
+                if let Some(ino) = c.inos.get_mut(&host) {
+                    ino.size = ino.size.min(*new_size);
+                }
             }
         }
     }
-
-    // Finally drop everything belonging to dead inodes.
-    for inum in &dead {
+    if recover {
+        for (inum, size) in sizes {
+            if let Some(ino) = c.inos.get_mut(&inum) {
+                ino.size = ino.size.max(size);
+            } else {
+                // A data head was flushed but the new inode never was.
+                c.data.remove(&inum);
+            }
+        }
+    }
+    for inum in dead {
         c.inos.remove(inum);
         c.dents.remove(inum);
         c.data.remove(inum);
-        c.xattrs.remove(inum);
         c.ino_pos.remove(inum);
     }
-    // And the dents pointing at them.
-    let lists: Vec<u32> = c.dents.keys().copied().collect();
-    for parent in lists {
-        if let Some(list) = c.dents.get_mut(&parent) {
-            list.retain(|(_, d)| !dead.contains(&(d.inum as u32)));
-        }
+    c.raw_xents
+        .retain(|(_, host, _, attr)| !dead.contains(host) && !dead.contains(attr));
+    for list in c.dents.values_mut() {
+        list.retain(|(_, d)| !dead.contains(&(d.inum as u32)));
     }
     Ok(())
 }

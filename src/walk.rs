@@ -46,6 +46,95 @@ impl Plan {
             link_groups: Vec::new(),
         }
     }
+    /// Remove one non-directory entry. If it owns a link group's data,
+    /// promote the first surviving alias in traversal order: mkfs must
+    /// see the owner before any of the remaining markers.
+    pub fn unlink(&mut self, path: &[String]) -> Result<()> {
+        fn at<'a>(mut node: &'a mut Inode, path: &[String]) -> Result<&'a mut Inode> {
+            for name in path {
+                let Kind::Dir(entries) = &mut node.kind else {
+                    return Err(Error::NotADirectory(name.clone()));
+                };
+                node = &mut entries
+                    .iter_mut()
+                    .find(|(n, _)| n == name)
+                    .ok_or_else(|| Error::NotFound(name.clone()))?
+                    .1;
+            }
+            Ok(node)
+        }
+
+        fn aliases(
+            node: &Inode,
+            path: &mut Vec<String>,
+            target: &[String],
+            out: &mut Vec<Vec<String>>,
+        ) {
+            match &node.kind {
+                Kind::Hardlink { target: t } if t == target => out.push(path.clone()),
+                Kind::Dir(entries) => {
+                    for (n, child) in entries {
+                        path.push(n.clone());
+                        aliases(child, path, target, out);
+                        path.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (name, parent) = path
+            .split_last()
+            .ok_or_else(|| Error::Other("cannot unlink root".into()))?;
+        let owner = match &at(&mut self.root, path)?.kind {
+            Kind::Dir(_) => return Err(Error::Other("cannot unlink directory".into())),
+            Kind::Hardlink { target } => target.clone(),
+            _ => path.to_vec(),
+        };
+        let group = self.link_groups.iter().position(|g| g.tree_path == owner);
+        let mut members = vec![];
+        if let Some(i) = group {
+            aliases(&self.root, &mut Vec::new(), &owner, &mut members);
+            if members.len() + 1 != self.link_groups[i].nlink as usize {
+                return Err(Error::BadNode("inconsistent hard link group".into()));
+            }
+            at(&mut self.root, &owner)?;
+        } else if owner != path {
+            return Err(Error::BadNode("hard link without group".into()));
+        }
+        let Kind::Dir(entries) = &mut at(&mut self.root, parent)?.kind else {
+            return Err(Error::NotADirectory(parent.join("/")));
+        };
+        let i = entries
+            .iter()
+            .position(|(n, _)| n == name)
+            .ok_or_else(|| Error::NotFound(name.clone()))?;
+        let (_, removed) = entries.remove(i);
+        if let Some(i) = group {
+            let count = members.len() as u32;
+            if count > 0 {
+                let new_owner = if path == owner {
+                    let first = &members[0];
+                    *at(&mut self.root, first)? = removed;
+                    for alias in &members[1..] {
+                        at(&mut self.root, alias)?.kind = Kind::Hardlink {
+                            target: first.clone(),
+                        };
+                    }
+                    first
+                } else {
+                    &owner
+                };
+                at(&mut self.root, new_owner)?.nlink = count;
+                self.link_groups[i].tree_path = new_owner.clone();
+                self.link_groups[i].nlink = count;
+            }
+            if count < 2 {
+                self.link_groups.remove(i);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Options of [`from_directory`].
